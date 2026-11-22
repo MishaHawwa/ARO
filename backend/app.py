@@ -1225,6 +1225,11 @@ def handle_emergency():
     }
 
     # Notify destination hospital portal in real time
+    hosp_tot_dist = round(distance_to_patient + distance_to_hospital, 2)
+    hosp_tot_dist_m = int(round(hosp_tot_dist * 1000.0))
+    hosp_tot_eta = eta_to_patient + max(1, round(distance_to_hospital * 2.0))
+    hosp_tot_eta_s = hosp_tot_eta * 60
+
     hospital_payload = {
         'emergency_id': emergency_id,
         'emergencyId': emergency_id,
@@ -1237,10 +1242,15 @@ def handle_emergency():
         'patient_location': patient_location,
         'hospital': response['hospital'],
         'hospital_id': best_hospital['id'],
+        'hospital_name': best_hospital['name'],
         'ambulance': response['ambulance'],
         'ambulance_id': nearest_ambulance['id'],
         'ambulance_location': nearest_ambulance['location'],
-        'eta': eta_to_patient + round(distance_to_hospital * 2.0),
+        'distance': hosp_tot_dist,
+        'distance_km': hosp_tot_dist,
+        'distance_meters': hosp_tot_dist_m,
+        'eta': hosp_tot_eta,
+        'eta_seconds': hosp_tot_eta_s,
         'status': 'Ambulance Dispatched'
     }
     socketio.emit('hospital_new_emergency', hospital_payload, room=f"hospital:{best_hospital['id']}")
@@ -1659,17 +1669,16 @@ def process_location_update(data):
     if not active:
         # If no active emergency, check if this is an idle ambulance updating its real GPS
         fleet_amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
-        if fleet_amb:
-            fleet_amb['location'] = {'lat': lat, 'lng': lng}
-            if heading is not None:
-                fleet_amb['heading'] = heading
-            if speed is not None:
-                fleet_amb['speed'] = speed
-            for d in DEFAULT_AMBULANCES:
-                if d['id'] == amb_id:
-                    d['location'] = {'lat': lat, 'lng': lng}
-                    if heading is not None: d['heading'] = heading
-                    if speed is not None: d['speed'] = speed
+        def_amb = next((d for d in DEFAULT_AMBULANCES if d['id'] == amb_id), None)
+        if fleet_amb or def_amb:
+            if fleet_amb:
+                fleet_amb['location'] = {'lat': lat, 'lng': lng}
+                if heading is not None: fleet_amb['heading'] = heading
+                if speed is not None: fleet_amb['speed'] = speed
+            if def_amb:
+                def_amb['location'] = {'lat': lat, 'lng': lng}
+                if heading is not None: def_amb['heading'] = heading
+                if speed is not None: def_amb['speed'] = speed
             update_ambulance_status(amb_id, {'location_lat': lat, 'location_lng': lng})
             return True, {
                 'code': 'IDLE_LOCATION_UPDATED',
@@ -1868,6 +1877,12 @@ def process_location_update(data):
         'latitude': lat,
         'longitude': lng,
         'location': {'lat': lat, 'lng': lng},
+        'ambulance_location': {'lat': lat, 'lng': lng},
+        'ambulanceLocation': {'lat': lat, 'lng': lng},
+        'patient_location': active.get('patient_location'),
+        'patientLocation': active.get('patient_location'),
+        'hospital_location': active.get('hospital_location'),
+        'hospitalLocation': active.get('hospital_location'),
         'accuracy': accuracy,
         'heading': heading,
         'speed': speed,
@@ -2077,6 +2092,8 @@ def handle_update_location(data):
                 'longitude': lng,
                 'patient_location': {'lat': lat, 'lng': lng},
                 'patientLocation': {'lat': lat, 'lng': lng},
+                'ambulance_location': active.get('ambulance_location'),
+                'ambulanceLocation': active.get('ambulance_location'),
                 'distance_km': dist,
                 'distanceKm': dist,
                 'distance_meters': dist_m,
@@ -2089,6 +2106,11 @@ def handle_update_location(data):
             socketio.emit('location_broadcast', broadcast_payload, room=f"emergency:{clean_id}")
             socketio.emit('location_broadcast', broadcast_payload, room=f"emergency_{clean_id}")
             socketio.emit('patient:location:updated', broadcast_payload, room=trip_room)
+
+            amb_id = active.get('ambulance_id')
+            if amb_id:
+                socketio.emit('location_broadcast', broadcast_payload, room=f"ambulance:{amb_id}")
+                socketio.emit('location_broadcast', broadcast_payload, room=f"ambulance_{amb_id}")
 
             hosp = active.get('hospital', {})
             hosp_id = hosp.get('id') if isinstance(hosp, dict) else None
@@ -2365,17 +2387,32 @@ def call_ambulance_fallback(ambulance, response):
 
 def notify_ambulance(ambulance, response):
     """Push the new job to the driver app in real time, and immediately call."""
+    trip_id = response.get('trip_id') or f"trip_{response['emergency_id']}"
+    hosp_info = response.get('hospital') or {}
+    hosp_name = hosp_info.get('name', 'Hospital') if isinstance(hosp_info, dict) else 'Hospital'
+    dist = response.get('distance', response.get('distance_km', 2.0))
+    dist_m = response.get('distance_meters', int(round(float(dist) * 1000.0)))
+    eta = response.get('eta', 5)
+    eta_s = response.get('eta_seconds', int(eta * 60))
+
     job_payload = {
         'emergency_id': response['emergency_id'],
         'emergencyId': response['emergency_id'],
+        'trip_id': trip_id,
+        'tripId': trip_id,
         'tracking_token': response.get('tracking_token'),
         'trackingToken': response.get('tracking_token'),
         'emergency_type': response['emergency_type'],
         'severity': response['severity'],
         'patient_location': response['patient_location'],
-        'hospital': response['hospital'],
-        'eta': response['eta'],
-        'distance': response.get('distance', 2.0),
+        'hospital': hosp_info,
+        'hospital_name': hosp_name,
+        'eta': eta,
+        'eta_seconds': eta_s,
+        'distance': dist,
+        'distance_km': dist,
+        'distance_meters': dist_m,
+        'ambulance': response.get('ambulance') or {'id': ambulance['id'], 'location': ambulance.get('location')},
         'ambulance_id': ambulance['id'],
         'ambulanceId': ambulance['id']
     }

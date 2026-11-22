@@ -17,6 +17,75 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
 });
 
+// Pure Web Audio API Oscillating Two-Tone Emergency Siren (No external mp3 required)
+class EmergencySiren {
+  constructor() {
+    this.audioCtx = null;
+    this.oscillator = null;
+    this.gainNode = null;
+    this.intervalId = null;
+    this.isPlaying = false;
+  }
+
+  start() {
+    if (this.isPlaying) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      this.audioCtx = new AudioCtx();
+      if (this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => {});
+      }
+
+      this.gainNode = this.audioCtx.createGain();
+      this.gainNode.gain.setValueAtTime(0.2, this.audioCtx.currentTime);
+      this.gainNode.connect(this.audioCtx.destination);
+
+      this.oscillator = this.audioCtx.createOscillator();
+      this.oscillator.type = 'sawtooth';
+      this.oscillator.frequency.setValueAtTime(720, this.audioCtx.currentTime);
+      this.oscillator.connect(this.gainNode);
+      this.oscillator.start();
+
+      this.isPlaying = true;
+
+      let high = false;
+      this.intervalId = setInterval(() => {
+        if (!this.isPlaying || !this.audioCtx || !this.oscillator) return;
+        high = !high;
+        const targetFreq = high ? 960 : 720;
+        try {
+          this.oscillator.frequency.cancelScheduledValues(this.audioCtx.currentTime);
+          this.oscillator.frequency.exponentialRampToValueAtTime(targetFreq, this.audioCtx.currentTime + 0.32);
+        } catch (e) {}
+      }, 350);
+    } catch (e) {
+      console.warn('[EmergencySiren]:', e);
+    }
+  }
+
+  stop() {
+    this.isPlaying = false;
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    if (this.oscillator) {
+      try {
+        this.oscillator.stop();
+        this.oscillator.disconnect();
+      } catch (e) {}
+      this.oscillator = null;
+    }
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close();
+      } catch (e) {}
+      this.audioCtx = null;
+    }
+  }
+}
+
 // Rotatable Google Maps-style navigation arrow/ambulance icon
 const createAmbulanceIcon = (heading = 0) => L.divIcon({
   className: 'rotatable-driver-ambulance-marker',
@@ -316,13 +385,132 @@ export default function App() {
   const [assignment, setAssignment] = useState(null);
   const [erBayNotice, setErBayNotice] = useState(null);
   const [myLocation, setMyLocation] = useState(null);
+  const [liveGps, setLiveGps] = useState(null);
+  const [isAlarmSounding, setIsAlarmSounding] = useState(false);
   const [isFollowing, setIsFollowing] = useState(true);
   const [isPinging, setIsPinging] = useState(false);
   const [routeInfo, setRouteInfo] = useState({ distanceKm: null, distanceMeters: null, etaMins: null, etaSeconds: null });
 
   const mapInstanceRef = useRef(null);
   const latestRouteGeometryRef = useRef(null);
+  const sirenRef = useRef(null);
+  if (!sirenRef.current) {
+    sirenRef.current = new EmergencySiren();
+  }
+
+  const liveGpsRef = useRef(null);
+  const socketRef = useRef(socket);
+  const ambulanceIdRef = useRef(ambulanceId);
+  const assignmentRef = useRef(assignment);
+  const statusRef = useRef(status);
+
+  useEffect(() => {
+    socketRef.current = socket;
+    ambulanceIdRef.current = ambulanceId;
+    assignmentRef.current = assignment;
+    statusRef.current = status;
+    liveGpsRef.current = liveGps;
+  });
+
   const isDebugMode = typeof window !== 'undefined' && window.location.search.includes('debug=true');
+
+  // Top-Level Continuous Hardware GPS Acquisition (strictly eliminates stale Anjumanabad location)
+  useEffect(() => {
+    if (!navigator.geolocation) return;
+
+    const handleGpsUpdate = (pos) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      if (typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) return;
+
+      const accuracy = pos.coords.accuracy ? Math.round(pos.coords.accuracy * 10) / 10 : null;
+      const speedKmh = pos.coords.speed && pos.coords.speed > 0 ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0;
+      const heading = pos.coords.heading && !isNaN(pos.coords.heading) && pos.coords.heading >= 0 ? Math.round(pos.coords.heading) : 0;
+      const timestamp = new Date().toISOString();
+
+      const gpsData = { lat, lng, heading, speed: speedKmh, accuracy, timestamp };
+      setLiveGps(gpsData);
+      setMyLocation({ lat, lng });
+      liveGpsRef.current = gpsData;
+
+      const curSocket = socketRef.current;
+      const curAmbId = ambulanceIdRef.current;
+      const curAssignment = assignmentRef.current;
+      const curTripId = curAssignment?.trip_id || (curAssignment?.emergency_id ? `trip_${curAssignment.emergency_id}` : undefined);
+      const curStatus = statusRef.current;
+
+      if (curSocket && curSocket.connected) {
+        const payload = {
+          ambulanceId: curAmbId,
+          ambulance_id: curAmbId,
+          emergencyId: curAssignment?.emergency_id,
+          emergency_id: curAssignment?.emergency_id,
+          tripId: curTripId,
+          trip_id: curTripId,
+          role: 'driver',
+          lat,
+          lng,
+          latitude: lat,
+          longitude: lng,
+          location: { lat, lng },
+          accuracy,
+          speed: speedKmh,
+          heading,
+          timestamp,
+          status: curStatus,
+          route_geometry: latestRouteGeometryRef.current
+        };
+        curSocket.emit('update_location', payload);
+        curSocket.emit('ambulance:location:update', payload);
+      }
+
+      if (curAmbId) {
+        fetch(`${API_BASE_URL}/api/ambulances/${curAmbId}/location`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ambulance_id: curAmbId,
+            emergency_id: curAssignment?.emergency_id,
+            lat,
+            lng,
+            accuracy,
+            heading,
+            speed: speedKmh,
+            timestamp
+          })
+        }).catch(() => {
+          fetch(`${API_BASE_URL}/api/ambulance/${curAmbId}/location`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ambulance_id: curAmbId,
+              emergency_id: curAssignment?.emergency_id,
+              lat,
+              lng,
+              accuracy,
+              heading,
+              speed: speedKmh,
+              timestamp
+            })
+          }).catch(() => {});
+        });
+      }
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      handleGpsUpdate,
+      (err) => console.warn('[Ambulance App] Initial GPS error:', err.message),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    );
+
+    const watchId = navigator.geolocation.watchPosition(
+      handleGpsUpdate,
+      (err) => console.warn('[Ambulance App] watchPosition error:', err.message),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    );
+
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, []);
 
   // Immediate hardware GPS acquisition to eliminate seeded coordinates
   const acquireHardwareGps = useCallback(() => {
@@ -454,6 +642,9 @@ export default function App() {
 
       newSocket.on('connect', () => {
         console.log('[Ambulance App] Connected to backend');
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
         newSocket.emit('join_ambulance', {
           ambulance_id: ambulanceId,
           ambulanceId,
@@ -470,6 +661,53 @@ export default function App() {
         setIsFollowing(true);
         const tripId = data.trip_id || `trip_${data.emergency_id}`;
         newSocket.emit('join_trip', { tripId });
+
+        // Trigger audible emergency siren alarm tone
+        if (sirenRef.current) {
+          sirenRef.current.start();
+          setIsAlarmSounding(true);
+        }
+
+        // Native browser Notification API
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          try {
+            new Notification('🚨 NEW EMERGENCY DISPATCH', {
+              body: `${data.emergency_type} (${data.severity || 'Urgent'}) — Destination: ${data.hospital_name || data.hospital?.name || 'Hospital'}`,
+              tag: `emergency_${data.emergency_id}`
+            });
+          } catch (e) {}
+        }
+
+        // Mobile haptic vibration
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate([500, 200, 500, 200, 500]);
+          } catch (e) {}
+        }
+
+        // Emit driver's live GPS to the trip room immediately
+        const curLive = liveGpsRef.current;
+        if (curLive) {
+          newSocket.emit('update_location', {
+            ambulance_id: ambulanceId,
+            ambulanceId: ambulanceId,
+            tripId,
+            trip_id: tripId,
+            emergency_id: data.emergency_id,
+            emergencyId: data.emergency_id,
+            role: 'driver',
+            lat: curLive.lat,
+            lng: curLive.lng,
+            latitude: curLive.lat,
+            longitude: curLive.lng,
+            location: { lat: curLive.lat, lng: curLive.lng },
+            heading: curLive.heading,
+            speed: curLive.speed,
+            accuracy: curLive.accuracy,
+            timestamp: new Date().toISOString()
+          });
+        }
+
         if (data.eta !== undefined) {
           setRouteInfo(prev => ({
             ...prev,
@@ -603,6 +841,11 @@ export default function App() {
 
   const respondToAssignment = async (accepted) => {
     try {
+      if (sirenRef.current) {
+        sirenRef.current.stop();
+      }
+      setIsAlarmSounding(false);
+
       if (accepted) {
         acquireHardwareGps();
       }
@@ -679,6 +922,11 @@ export default function App() {
 
   const updateStatus = async (newStatus) => {
     try {
+      if (sirenRef.current) {
+        sirenRef.current.stop();
+      }
+      setIsAlarmSounding(false);
+
       if (socket && assignment) {
         socket.emit('driver_status_update', {
           ambulance_id: ambulanceId,
@@ -895,43 +1143,93 @@ export default function App() {
 
         {status === 'assigned' && assignment && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <div style={{ background: '#fff1f2', padding: 26, borderRadius: 16, boxShadow: '0 10px 25px rgba(225, 29, 72, 0.08)', border: '1px solid #fecdd3' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h1 style={{ color: '#e11d48', margin: 0, fontSize: '1.7rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  ⚠️ NEW EMERGENCY DISPATCH
+            <div style={{
+              background: '#fff1f2',
+              padding: 26,
+              borderRadius: 16,
+              boxShadow: '0 12px 30px rgba(225, 29, 72, 0.18)',
+              border: '2px solid #f43f5e',
+              animation: isAlarmSounding ? 'pulse 1.5s infinite' : 'none'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
+                <h1 style={{ color: '#e11d48', margin: 0, fontSize: '1.75rem', display: 'flex', alignItems: 'center', gap: '12px', fontWeight: 'bold' }}>
+                  🚨 NEW EMERGENCY DISPATCH
                 </h1>
-                <span style={{ background: '#e11d48', color: 'white', padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 'bold' }}>Immediate Action</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  {isAlarmSounding && (
+                    <button
+                      onClick={() => {
+                        if (sirenRef.current) sirenRef.current.stop();
+                        setIsAlarmSounding(false);
+                      }}
+                      style={{
+                        padding: '8px 16px',
+                        background: '#fee2e2',
+                        color: '#b91c1c',
+                        border: '1px solid #f87171',
+                        borderRadius: '20px',
+                        fontSize: '0.84rem',
+                        fontWeight: 'bold',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      🔇 Mute Siren
+                    </button>
+                  )}
+                  <span style={{ background: '#e11d48', color: 'white', padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 'bold' }}>Immediate Action</span>
+                </div>
               </div>
               
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginBottom: '22px' }}>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
                   <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Condition</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#e11d48', marginTop: '4px' }}>{assignment.emergency_type}</div>
+                  <div style={{ fontSize: '1.2rem', fontWeight: 'bold', color: '#e11d48', marginTop: '4px' }}>{assignment.emergency_type}</div>
                 </div>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
                   <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Severity</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#d97706', marginTop: '4px' }}>{assignment.severity}</div>
+                  <div style={{ fontSize: '1.2rem', fontWeight: 'bold', color: '#d97706', marginTop: '4px' }}>{assignment.severity || 'High'}</div>
                 </div>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Assigned Hospital</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#2563eb', marginTop: '4px' }}>{assignment.hospital?.name}</div>
+                  <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Patient Coordinates / Dist</div>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 'bold', color: '#0f172a', marginTop: '4px', fontFamily: 'monospace' }}>
+                    {assignment.patient_location ? `${assignment.patient_location.lat.toFixed(4)}, ${assignment.patient_location.lng.toFixed(4)}` : 'Acquired'}
+                    <span style={{ fontSize: '0.85rem', color: '#059669', marginLeft: '6px' }}>({assignment.distance_km || assignment.distance || 2.0} km)</span>
+                  </div>
                 </div>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Estimated ETA</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#059669', marginTop: '4px' }}>{assignment.eta} mins</div>
+                  <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Destination Hospital</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#2563eb', marginTop: '4px' }}>{assignment.hospital_name || assignment.hospital?.name}</div>
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: 16 }}>
                 <button 
                   onClick={() => respondToAssignment(true)}
-                  style={{ flex: 1, padding: 18, fontSize: 18, background: '#e11d48', color: 'white', border: 'none', borderRadius: 12, cursor: 'pointer', fontWeight: 'bold', boxShadow: '0 4px 14px rgba(225, 29, 72, 0.35)' }}
+                  style={{
+                    flex: 2,
+                    padding: '18px 24px',
+                    fontSize: '1.25rem',
+                    background: '#dc2626',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: 14,
+                    cursor: 'pointer',
+                    fontWeight: 'bold',
+                    boxShadow: '0 6px 20px rgba(220, 38, 38, 0.45)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '10px'
+                  }}
                 >
-                  ✓ ACCEPT DISPATCH
+                  🚨 ACKNOWLEDGE & NAVIGATE
                 </button>
                 <button 
                   onClick={() => respondToAssignment(false)}
-                  style={{ flex: 1, padding: 18, fontSize: 18, background: 'white', color: '#e11d48', border: '2px solid #e11d48', borderRadius: 12, cursor: 'pointer', fontWeight: 'bold' }}
+                  style={{ flex: 1, padding: 18, fontSize: 17, background: 'white', color: '#e11d48', border: '2px solid #e11d48', borderRadius: 14, cursor: 'pointer', fontWeight: 'bold' }}
                 >
                   ✕ DECLINE
                 </button>
@@ -1023,12 +1321,14 @@ export default function App() {
             <div style={{ height: '520px', borderRadius: '16px', overflow: 'hidden', border: '1px solid #e2e8f0', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', position: 'relative' }}>
               
               {(() => {
-                const driverAmbulanceLocation = myLocation || assignment?.ambulance?.location;
+                const driverAmbulanceLocation = (liveGps ? { lat: liveGps.lat, lng: liveGps.lng } : null) || myLocation || assignment?.ambulance?.location;
+                const activeHeading = liveGps?.heading !== undefined && liveGps?.heading !== null ? liveGps.heading : telemetry.heading;
+                const activeSpeed = liveGps?.speed !== undefined && liveGps?.speed !== null ? liveGps.speed : telemetry.speed;
                 return GOOGLE_MAPS_KEY && driverAmbulanceLocation && activeDestination ? (
                   <GoogleMapsNavigation
                     start={driverAmbulanceLocation}
                     end={activeDestination}
-                    heading={telemetry.heading}
+                    heading={activeHeading}
                     isFollowing={isFollowing}
                     onUserPan={() => setIsFollowing(false)}
                     onRecenter={handleRecenter}
@@ -1051,11 +1351,11 @@ export default function App() {
 
                     {/* Rotatable Driver Ambulance Marker - Live hardware GPS strictly prioritized */}
                     {driverAmbulanceLocation && (
-                      <Marker position={[driverAmbulanceLocation.lat, driverAmbulanceLocation.lng]} icon={createAmbulanceIcon(telemetry.heading)}>
+                      <Marker position={[driverAmbulanceLocation.lat, driverAmbulanceLocation.lng]} icon={createAmbulanceIcon(activeHeading)}>
                         <Popup>
                           <strong>Ambulance Unit</strong><br />
-                          Speed: {telemetry.speed} km/h<br />
-                          Heading: {telemetry.heading}°
+                          Speed: {activeSpeed} km/h<br />
+                          Heading: {activeHeading}°
                         </Popup>
                       </Marker>
                     )}

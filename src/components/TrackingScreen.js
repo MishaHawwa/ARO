@@ -691,9 +691,20 @@ function TrackingScreen({ data, onBack }) {
       if (update.phase) setJourneyPhase(update.phase);
       if (update.eta !== undefined) {
         setLiveEta(update.eta);
+      } else if (update.eta_seconds !== undefined) {
+        setLiveEta(Math.max(1, Math.round(update.eta_seconds / 60)));
       }
       if (update.distanceKm !== undefined) setLiveDistance(update.distanceKm);
       else if (update.distance_km !== undefined) setLiveDistance(update.distance_km);
+      else if (update.distance_meters !== undefined) setLiveDistance(Number((update.distance_meters / 1000).toFixed(1)));
+      else if (update.distanceMeters !== undefined) setLiveDistance(Number((update.distanceMeters / 1000).toFixed(1)));
+
+      if (update.ambulance_location && typeof update.ambulance_location.lat === 'number' && typeof update.ambulance_location.lng === 'number') {
+        setAmbulanceLocation({ lat: update.ambulance_location.lat, lng: update.ambulance_location.lng });
+      }
+      if (update.patient_location && typeof update.patient_location.lat === 'number' && typeof update.patient_location.lng === 'number') {
+        setPatientLocation({ lat: update.patient_location.lat, lng: update.patient_location.lng });
+      }
 
       // Ingest live road geometry if provided by ambulance or backend
       if (update.route_geometry && Array.isArray(update.route_geometry) && update.route_geometry.length > 1) {
@@ -730,6 +741,14 @@ function TrackingScreen({ data, onBack }) {
         if (typeof patLat === 'number' && typeof patLng === 'number') {
           setPatientLocation({ lat: patLat, lng: patLng });
         }
+        if (update.eta !== undefined) {
+          setLiveEta(update.eta);
+        } else if (update.eta_seconds !== undefined) {
+          setLiveEta(Math.max(1, Math.round(update.eta_seconds / 60)));
+        }
+        if (update.distanceKm !== undefined) setLiveDistance(update.distanceKm);
+        else if (update.distance_km !== undefined) setLiveDistance(update.distance_km);
+        else if (update.distance_meters !== undefined) setLiveDistance(Number((update.distance_meters / 1000).toFixed(1)));
       } else {
         handleLocationUpdate(update);
       }

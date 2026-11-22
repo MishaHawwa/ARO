@@ -79,6 +79,54 @@ const SPECIALTY_OPTIONS = [
   'General Physician'
 ];
 
+const SPECIALTY_MAP = {
+  'Cardiac Arrest': 'Cardiologist',
+  'Trauma / Accident': 'Trauma Surgeon',
+  'Stroke': 'Neurologist',
+  'Respiratory Distress': 'Pulmonologist',
+  'Severe Burn': 'Plastic Surgeon / Burn Specialist',
+  'Pediatric Emergency': 'Pediatrician',
+  'General Medical': 'Emergency Physician'
+};
+
+// Pure Web Audio API Gentle Clinical Chime (Distinct double-chime, non-looping)
+function playClinicalChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    // Tone 1: C5 (523.25 Hz)
+    const osc1 = ctx.createOscillator();
+    const gain1 = ctx.createGain();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(523.25, ctx.currentTime);
+    gain1.gain.setValueAtTime(0.16, ctx.currentTime);
+    gain1.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+    osc1.connect(gain1);
+    gain1.connect(ctx.destination);
+    osc1.start(ctx.currentTime);
+    osc1.stop(ctx.currentTime + 0.5);
+
+    // Tone 2: E5 (659.25 Hz) after 160ms
+    const osc2 = ctx.createOscillator();
+    const gain2 = ctx.createGain();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(659.25, ctx.currentTime + 0.16);
+    gain2.gain.setValueAtTime(0.18, ctx.currentTime + 0.16);
+    gain2.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.7);
+    osc2.connect(gain2);
+    gain2.connect(ctx.destination);
+    osc2.start(ctx.currentTime + 0.16);
+    osc2.stop(ctx.currentTime + 0.75);
+  } catch (e) {
+    console.warn('[ClinicalChime]:', e);
+  }
+}
+
 export default function App() {
   const [isUnlocked, setIsUnlocked] = useState(() => sessionStorage.getItem('hospital_passcode_verified') === 'true');
   const [passcode, setPasscode] = useState('');
@@ -91,6 +139,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [socket, setSocket] = useState(null);
   const [emergencies, setEmergencies] = useState({});
+  const [incomingAlert, setIncomingAlert] = useState(null);
   const [nowEpoch, setNowEpoch] = useState(Date.now());
 
   // Resource management local state
@@ -209,6 +258,16 @@ export default function App() {
 
       newSocket.on('hospital_new_emergency', (data) => {
         console.log('New emergency assigned to hospital:', data);
+        playClinicalChime();
+        const spec = (data.emergency_type && SPECIALTY_MAP[data.emergency_type]) || 'Emergency Physician';
+        setIncomingAlert({
+          emergency_id: data.emergency_id,
+          emergency_type: data.emergency_type,
+          severity: data.severity || 'High',
+          eta: data.eta || 5,
+          specialist: spec,
+          hospital_name: data.hospital_name || data.hospital?.name || selectedHospital?.name
+        });
         const tripId = data.trip_id || `trip_${data.emergency_id}`;
         setEmergencies(prev => ({
           ...prev,
@@ -684,6 +743,74 @@ export default function App() {
       </div>
 
       <div style={{ padding: '24px', maxWidth: '1280px', margin: '0 auto', width: '100%', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: '24px' }}>
+
+        {/* Incoming Patient Alert Toast / Banner */}
+        {incomingAlert && (
+          <div style={{
+            background: 'linear-gradient(90deg, #991b1b 0%, #b91c1c 100%)',
+            color: 'white',
+            padding: '16px 24px',
+            borderRadius: '14px',
+            boxShadow: '0 8px 24px rgba(185, 28, 28, 0.35)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '14px',
+            border: '2px solid #f87171'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+              <span style={{ fontSize: '2.2rem' }}>🚑</span>
+              <div>
+                <div style={{ fontWeight: 'bold', fontSize: '1.2rem', letterSpacing: '0.3px' }}>
+                  Incoming {incomingAlert.severity} {incomingAlert.emergency_type} — ETA {incomingAlert.eta} min
+                </div>
+                <div style={{ fontSize: '0.9rem', opacity: 0.95, marginTop: '2px' }}>
+                  • Prepare ER Bay & {incomingAlert.specialist}
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <button
+                onClick={() => {
+                  setPreparingEmergencyId(incomingAlert.emergency_id);
+                  setIncomingAlert(null);
+                }}
+                style={{
+                  padding: '10px 20px',
+                  background: 'white',
+                  color: '#b91c1c',
+                  border: 'none',
+                  borderRadius: '8px',
+                  fontWeight: 'bold',
+                  fontSize: '0.92rem',
+                  cursor: 'pointer',
+                  boxShadow: '0 2px 8px rgba(0,0,0,0.15)'
+                }}
+              >
+                🏥 View / Prepare ER Bay
+              </button>
+              <button
+                onClick={() => setIncomingAlert(null)}
+                style={{
+                  background: 'rgba(255,255,255,0.2)',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '50%',
+                  width: '32px',
+                  height: '32px',
+                  cursor: 'pointer',
+                  fontSize: '16px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Global Live Stat Counters */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '16px' }}>

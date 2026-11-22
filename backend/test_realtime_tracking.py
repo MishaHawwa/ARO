@@ -516,5 +516,89 @@ class TestRealTimeTracking(unittest.TestCase):
         self.assertLess(dist3, dist2)
         self.assertEqual(ACTIVE_EMERGENCIES[emg_id]['ambulance_location']['lat'], 12.8730)
 
+    def test_driver_update_location_replaces_anjumanabad_and_recalculates(self):
+        """Driver update_location updates both AMBULANCES and ACTIVE_EMERGENCIES away from Anjumanabad, recalculating distance & ETA."""
+        res = self.client.post('/api/emergency', json={
+            'type': 'Heart Attack',
+            'location': {'lat': 13.9850, 'lng': 74.5580}
+        })
+        self.assertEqual(res.status_code, 200)
+        emg = res.get_json()
+        emg_id = emg['emergency_id']
+        amb_id = emg['ambulance']['id']
+
+        # Join trip room on socket client
+        self.socket_client.emit('join_trip', {'tripId': f"trip_{emg_id}"})
+        time.sleep(0.1)
+
+        # Real GPS coordinate from device (away from Anjumanabad 13.9780, 74.5520)
+        real_lat1 = 14.0120
+        real_lng1 = 74.5850
+        time.sleep(0.8)
+        now1 = time.time()
+
+        self.socket_client.emit('update_location', {
+            'role': 'driver',
+            'ambulance_id': amb_id,
+            'emergency_id': emg_id,
+            'tripId': f"trip_{emg_id}",
+            'lat': real_lat1,
+            'lng': real_lng1,
+            'speed': 45.0,
+            'heading': 180,
+            'timestamp': now1
+        })
+        time.sleep(0.2)
+
+        # Verify in-memory state updated away from Anjumanabad
+        self.assertEqual(ACTIVE_EMERGENCIES[emg_id]['ambulance_location']['lat'], real_lat1)
+        self.assertEqual(ACTIVE_EMERGENCIES[emg_id]['ambulance_location']['lng'], real_lng1)
+        fleet_amb = next(a for a in fetch_ambulances() if a['id'] == amb_id)
+        self.assertEqual(fleet_amb['location']['lat'], real_lat1)
+        self.assertEqual(fleet_amb['location']['lng'], real_lng1)
+
+        dist1 = ACTIVE_EMERGENCIES[emg_id]['remaining_distance_meters']
+        eta1 = ACTIVE_EMERGENCIES[emg_id]['remaining_eta_seconds']
+        self.assertIsNotNone(dist1)
+        self.assertIsNotNone(eta1)
+
+        # Driver physically moves closer to patient (~60m movement in 2s, ~110 km/h)
+        real_lat2 = 14.0116
+        real_lng2 = 74.5846
+        time.sleep(0.8)
+        now2 = now1 + 2.0
+
+        self.socket_client.emit('update_location', {
+            'role': 'driver',
+            'ambulance_id': amb_id,
+            'emergency_id': emg_id,
+            'tripId': f"trip_{emg_id}",
+            'lat': real_lat2,
+            'lng': real_lng2,
+            'speed': 45.0,
+            'heading': 185,
+            'timestamp': now2
+        })
+        time.sleep(0.2)
+
+        # Verify position updated and distance/ETA recalculated dynamically
+        self.assertEqual(ACTIVE_EMERGENCIES[emg_id]['ambulance_location']['lat'], real_lat2)
+        self.assertEqual(ACTIVE_EMERGENCIES[emg_id]['ambulance_location']['lng'], real_lng2)
+        dist2 = ACTIVE_EMERGENCIES[emg_id]['remaining_distance_meters']
+        eta2 = ACTIVE_EMERGENCIES[emg_id]['remaining_eta_seconds']
+        self.assertLess(dist2, dist1)
+        self.assertLess(eta2, eta1)
+
+        # Verify broadcast packet received has all required fields
+        received = self.socket_client.get_received()
+        broadcast_events = [e for e in received if e['name'] == 'location_broadcast']
+        self.assertTrue(len(broadcast_events) > 0)
+        last_bcast = broadcast_events[-1]['args'][0]
+        self.assertIn('distance_meters', last_bcast)
+        self.assertIn('eta_seconds', last_bcast)
+        self.assertIn('ambulance_location', last_bcast)
+        self.assertIn('patient_location', last_bcast)
+        self.assertEqual(last_bcast['ambulance_location']['lat'], real_lat2)
+
 if __name__ == '__main__':
     unittest.main()

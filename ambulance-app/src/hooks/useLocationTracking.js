@@ -295,6 +295,27 @@ export function useLocationTracking({
         const curStatus = statusRef.current;
         const curTripId = curEmgId ? `trip_${curEmgId.replace('trip_', '')}` : undefined;
 
+        const payload = {
+          ambulanceId: curAmbId,
+          ambulance_id: curAmbId,
+          emergencyId: curEmgId,
+          emergency_id: curEmgId,
+          tripId: curTripId,
+          trip_id: curTripId,
+          role: 'driver',
+          trackingToken: curToken,
+          latitude: latitude,
+          longitude: longitude,
+          lat: latitude,
+          lng: longitude,
+          location: locObj,
+          accuracy: parsedAccuracy,
+          heading: effectiveHeading,
+          speed: parsedSpeedKmh,
+          timestamp: isoTs,
+          status: curStatus
+        };
+
         if (curSocket && curSocket.connected) {
           curSocket.emit('update_location', payload);
           curSocket.emit('ambulance:location:update', payload);
