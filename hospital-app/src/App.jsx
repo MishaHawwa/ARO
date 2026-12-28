@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import io from 'socket.io-client';
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
@@ -325,6 +325,10 @@ export default function App() {
             }
           }
 
+          const nextRoute = Array.isArray(update.route_geometry) && update.route_geometry.length >= 2
+            ? update.route_geometry.map(pt => Array.isArray(pt) ? pt : [pt.lat, pt.lng])
+            : existing.route_geometry;
+
           return {
             ...prev,
             [emgId]: {
@@ -335,6 +339,7 @@ export default function App() {
               distance: update.distance_km || update.distanceKm || existing.distance,
               heading: calculatedHeading !== undefined ? calculatedHeading : existing.heading,
               speed: update.speed !== undefined ? update.speed : existing.speed,
+              route_geometry: nextRoute,
               last_updated: Date.now()
             }
           };
@@ -1251,6 +1256,12 @@ export default function App() {
                           <Marker position={[emg.patient_location.lat, emg.patient_location.lng]}>
                             <Popup>Patient Location</Popup>
                           </Marker>
+                        )}
+                        {Array.isArray(emg.route_geometry) && emg.route_geometry.length >= 2 && (
+                          <Polyline
+                            positions={emg.route_geometry.map(pt => Array.isArray(pt) ? pt : [pt.lat, pt.lng])}
+                            pathOptions={{ color: '#2563eb', weight: 4, opacity: 0.9 }}
+                          />
                         )}
                       </MapContainer>
                     </div>

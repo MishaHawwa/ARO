@@ -1,9 +1,17 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import io from 'socket.io-client';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import useLocationTracking from '../hooks/useLocationTracking';
+import {
+  fetchRoadRoute,
+  normalizeRoutePoints,
+  analyzePositionOnPolyline,
+  haversineMeters,
+  formatReadableEta,
+  formatDistanceDisplay
+} from '../utils/routing';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://aro-backend-tvkq.onrender.com');
 
@@ -34,47 +42,76 @@ const FLEET_UNITS = [
   { id: 'a1c0d054-8d8a-42d6-b4fc-aecfb77f0003', alias: 'Unit KA-A1C1', label: 'Mangalore Kankanady' }
 ];
 
-function generateRoadWaypoints(start, end) {
-  if (!start || !end) return [];
-  const lat1 = start.lat !== undefined ? start.lat : start[0];
-  const lng1 = start.lng !== undefined ? start.lng : start[1];
-  const lat2 = end.lat !== undefined ? end.lat : end[0];
-  const lng2 = end.lng !== undefined ? end.lng : end[1];
+const driverPatientIcon = L.divIcon({
+  className: 'cra-driver-patient-marker',
+  html: `<div style="background:#ef4444;color:white;border:2px solid white;border-radius:50%;width:32px;height:32px;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 8px rgba(0,0,0,0.3);font-size:16px;">📍</div>`,
+  iconSize: [32, 32],
+  iconAnchor: [16, 32]
+});
 
-  const dLat = lat2 - lat1;
-  const dLng = lng2 - lng1;
-  if (Math.abs(dLat) < 0.0001 && Math.abs(dLng) < 0.0001) {
-    return [[lat1, lng1], [lat2, lng2]];
-  }
+const driverHospitalIcon = L.divIcon({
+  className: 'cra-driver-hospital-marker',
+  html: `<div style="background:#10b981;color:white;border:2px solid white;border-radius:50%;width:32px;height:32px;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 8px rgba(0,0,0,0.3);font-size:16px;">🏥</div>`,
+  iconSize: [32, 32],
+  iconAnchor: [16, 32]
+});
 
-  const pts = [
-    [lat1, lng1],
-    [lat1 + dLat * 0.45, lng1 + dLng * 0.08],
-    [lat1 + dLat * 0.52, lng1 + dLng * 0.82],
-    [lat2, lng2]
-  ];
+const createDriverAmbulanceIcon = (heading = 0) => L.divIcon({
+  className: 'cra-driver-amb-marker',
+  html: `<div style="width:40px;height:40px;display:flex;align-items:center;justify-content:center;transform:rotate(${heading || 0}deg);transition:transform 0.3s ease;"><div style="background:#d32f2f;color:white;border:2px solid white;border-radius:50%;width:34px;height:34px;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 10px rgba(0,0,0,0.3);font-size:18px;">🚑</div></div>`,
+  iconSize: [40, 40],
+  iconAnchor: [20, 20]
+});
 
-  const smooth = [];
-  for (let i = 0; i < pts.length - 1; i++) {
-    const pA = pts[i];
-    const pB = pts[i + 1];
-    const steps = 6;
-    for (let s = 0; s < steps; s++) {
-      const f = s / steps;
-      smooth.push([pA[0] + (pB[0] - pA[0]) * f, pA[1] + (pB[1] - pA[1]) * f]);
+function RouteBoundsFitter({ start, end, routePoints = [], fitTrigger = 0, disabled = false }) {
+  const map = useMap();
+  const lastFitRef = useRef('');
+
+  useEffect(() => {
+    if (!map || disabled) return;
+    const pts = [];
+    if (start?.lat && start?.lng) pts.push([start.lat, start.lng]);
+    if (end?.lat && end?.lng) pts.push([end.lat, end.lng]);
+    if (Array.isArray(routePoints) && routePoints.length >= 2) {
+      const step = Math.max(1, Math.floor(routePoints.length / 20));
+      for (let i = 0; i < routePoints.length; i += step) {
+        pts.push(routePoints[i]);
+      }
+      pts.push(routePoints[routePoints.length - 1]);
     }
-  }
-  smooth.push([lat2, lng2]);
-  return smooth;
+    if (pts.length === 0) return;
+
+    const key = `${fitTrigger}:${start ? 1 : 0}:${end ? `${end.lat.toFixed(3)},${end.lng.toFixed(3)}` : 0}:${routePoints.length > 1 ? 1 : 0}`;
+    if (key === lastFitRef.current) return;
+    lastFitRef.current = key;
+
+    try {
+      if (pts.length >= 2) {
+        map.fitBounds(pts, { padding: [55, 55], maxZoom: 16, animate: true });
+      } else {
+        map.setView(pts[0], 14);
+      }
+    } catch (e) {}
+  }, [map, start?.lat, start?.lng, end?.lat, end?.lng, routePoints, fitTrigger, disabled]);
+
+  return null;
 }
 
-function MapRecenter({ center }) {
+function MapRecenter({ center, enabled = false, onUserDrag }) {
   const map = useMap();
+
   useEffect(() => {
-    if (center && center[0] && center[1]) {
-      map.panTo(center, { animate: true });
+    if (!map) return;
+    const onDrag = () => { if (onUserDrag) onUserDrag(); };
+    map.on('dragstart', onDrag);
+    return () => { map.off('dragstart', onDrag); };
+  }, [map, onUserDrag]);
+
+  useEffect(() => {
+    if (enabled && center && center[0] && center[1]) {
+      map.panTo(center, { animate: true, duration: 0.7 });
     }
-  }, [center, map]);
+  }, [center, enabled, map]);
   return null;
 }
 
@@ -85,11 +122,43 @@ export default function AmbulanceApp() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [ambulanceId, setAmbulanceId] = useState(initialAmbId);
   const [socket, setSocket] = useState(null);
+  const [socketStatus, setSocketStatus] = useState('disconnected');
   const [status, setStatus] = useState('idle'); // idle, assigned, en_route_to_patient, en_route_to_hospital, arrived_at_hospital
   const [assignment, setAssignment] = useState(null);
   const [myLocation, setMyLocation] = useState(null);
+  const [lastGpsTime, setLastGpsTime] = useState(null);
   const [gpsPermissionError, setGpsPermissionError] = useState(null);
-  const [routeInfo, setRouteInfo] = useState({ distanceKm: null, distanceMeters: null, etaMins: null, etaSeconds: null });
+  const [roadRoute, setRoadRoute] = useState([]);
+  const [isLoadingRoute, setIsLoadingRoute] = useState(false);
+  const [routeError, setRouteError] = useState(null);
+  const [isFollowing, setIsFollowing] = useState(false);
+  const [fitTrigger, setFitTrigger] = useState(0);
+  const [routeRetryNonce, setRouteRetryNonce] = useState(0);
+  const [routeInfo, setRouteInfo] = useState({
+    totalDistanceKm: null,
+    totalDistanceMeters: null,
+    totalDurationSeconds: null,
+    distanceKm: null,
+    distanceMeters: null,
+    etaMins: null,
+    etaSeconds: null
+  });
+
+  const socketRef = useRef(socket);
+  const myLocationRef = useRef(myLocation);
+  const assignmentRef = useRef(assignment);
+  const latestRouteRef = useRef([]);
+  const lastFetchTimeRef = useRef(0);
+  const lastFetchOriginRef = useRef(null);
+  const lastFetchDestRef = useRef(null);
+  const lastFetchPhaseRef = useRef(null);
+  const isFetchingRef = useRef(false);
+
+  useEffect(() => {
+    socketRef.current = socket;
+    myLocationRef.current = myLocation;
+    assignmentRef.current = assignment;
+  });
 
   // Direct device GPS acquisition (strictly real device coordinates, high accuracy, zero cache)
   const requestDeviceGps = useCallback(() => {
@@ -104,20 +173,29 @@ export default function AmbulanceApp() {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude
         };
+        const ts = new Date().toISOString();
         setMyLocation(coords);
+        setLastGpsTime(ts);
         setGpsPermissionError(null);
-        if (socket && socket.connected) {
-          socket.emit('update_location', {
+        const curSocket = socketRef.current;
+        const curAssign = assignmentRef.current;
+        if (curSocket && curSocket.connected) {
+          curSocket.emit('update_location', {
+            role: 'driver',
             ambulance_id: ambulanceId,
             ambulanceId,
+            emergency_id: curAssign?.emergency_id,
+            emergencyId: curAssign?.emergency_id,
+            tripId: curAssign?.trip_id || (curAssign?.emergency_id ? `trip_${curAssign.emergency_id}` : undefined),
             lat: coords.lat,
             lng: coords.lng,
             latitude: coords.lat,
             longitude: coords.lng,
-            speed: pos.coords.speed || 0,
+            speed: pos.coords.speed ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0,
+            speed_unit: 'kmh',
             heading: pos.coords.heading || 0,
             accuracy: pos.coords.accuracy,
-            timestamp: new Date().toISOString()
+            timestamp: ts
           });
         }
         fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/location`, {
@@ -125,11 +203,14 @@ export default function AmbulanceApp() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ambulance_id: ambulanceId,
+            emergency_id: curAssign?.emergency_id,
             lat: coords.lat,
             lng: coords.lng,
-            speed: pos.coords.speed || 0,
+            speed: pos.coords.speed ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0,
+            speed_unit: 'kmh',
             heading: pos.coords.heading || 0,
-            accuracy: pos.coords.accuracy
+            accuracy: pos.coords.accuracy,
+            timestamp: ts
           })
         }).catch(err => console.warn('Could not post initial ambulance location:', err));
       },
@@ -142,7 +223,7 @@ export default function AmbulanceApp() {
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
-  }, [ambulanceId, socket]);
+  }, [ambulanceId]);
 
   // Request real hardware GPS immediately on mount and start high-accuracy continuous watch
   useEffect(() => {
@@ -152,6 +233,7 @@ export default function AmbulanceApp() {
       (pos) => {
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         setMyLocation(coords);
+        setLastGpsTime(new Date().toISOString());
         setGpsPermissionError(null);
       },
       (err) => {
@@ -164,50 +246,95 @@ export default function AmbulanceApp() {
     return () => navigator.geolocation.clearWatch(watchId);
   }, [requestDeviceGps]);
 
-  // WebSocket Connection
+  // WebSocket Connection (stable without tearing down on GPS updates)
   useEffect(() => {
     if (isLoggedIn) {
+      setSocketStatus('reconnecting');
       const newSocket = io(API_BASE_URL, {
         reconnection: true,
-        reconnectionAttempts: 10,
-        reconnectionDelay: 1000
+        reconnectionAttempts: Infinity,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 5000
       });
       setSocket(newSocket);
 
-      newSocket.on('connect', () => {
-        console.log('Ambulance connected to backend:', ambulanceId);
+      const syncSocketRooms = () => {
+        const loc = myLocationRef.current;
         newSocket.emit('join_ambulance', {
           ambulance_id: ambulanceId,
           ambulanceId,
-          lat: myLocation?.lat,
-          lng: myLocation?.lng
+          lat: loc?.lat,
+          lng: loc?.lng
         });
+        const curEmgId = assignmentRef.current?.emergency_id || assignmentRef.current?.emergencyId;
+        if (curEmgId) {
+          newSocket.emit('join_trip', { tripId: `trip_${curEmgId}` });
+        }
+      };
+
+      newSocket.on('connect', () => {
+        setSocketStatus('connected');
+        syncSocketRooms();
+      });
+
+      newSocket.on('reconnect', () => {
+        setSocketStatus('connected');
+        syncSocketRooms();
+        requestDeviceGps();
+      });
+
+      newSocket.on('disconnect', () => {
+        setSocketStatus('reconnecting');
       });
 
       newSocket.on('new_assignment', (data) => {
         console.log('New assignment received:', data);
         setAssignment(data);
         setStatus('assigned');
+        setIsFollowing(false);
+        setFitTrigger(n => n + 1);
+        setRouteError(null);
+
+        const pts = normalizeRoutePoints(data.route_geometry);
+        if (pts.length >= 2) {
+          setRoadRoute(pts);
+          latestRouteRef.current = pts;
+          lastFetchTimeRef.current = Date.now();
+          lastFetchDestRef.current = data.patient_location || null;
+          lastFetchPhaseRef.current = 'assigned';
+        } else {
+          setRoadRoute([]);
+          latestRouteRef.current = [];
+          lastFetchTimeRef.current = 0;
+        }
+
         const tripId = data.trip_id || `trip_${data.emergency_id}`;
         newSocket.emit('join_trip', { tripId });
-        if (data.eta !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            etaMins: data.eta,
-            etaSeconds: data.eta_seconds || (data.eta * 60)
-          }));
-        }
-        if (data.distance !== undefined || data.distance_km !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            distanceKm: data.distance || data.distance_km,
-            distanceMeters: data.distance_meters || (data.distance ? Math.round(data.distance * 1000) : null)
-          }));
-        }
+
+        const dKm = data.distance ?? data.distance_km ?? null;
+        const totKm = data.total_distance_km ?? dKm;
+        const dMeters = data.distance_meters ?? (dKm !== null ? Math.round(dKm * 1000) : null);
+        const totMeters = data.total_distance_meters ?? (totKm !== null ? Math.round(totKm * 1000) : dMeters);
+        const etaS = data.eta_seconds ?? (data.eta !== undefined ? data.eta * 60 : null);
+        setRouteInfo(prev => ({
+          ...prev,
+          totalDistanceKm: totKm ?? prev.totalDistanceKm,
+          totalDistanceMeters: totMeters ?? prev.totalDistanceMeters,
+          totalDurationSeconds: etaS ?? prev.totalDurationSeconds,
+          distanceKm: dKm ?? prev.distanceKm,
+          distanceMeters: dMeters ?? prev.distanceMeters,
+          etaMins: data.eta ?? prev.etaMins,
+          etaSeconds: etaS ?? prev.etaSeconds
+        }));
         if (navigator.vibrate) navigator.vibrate([300, 100, 300]);
       });
 
-      newSocket.on('location_broadcast', (update) => {
+      const handleBroadcastUpdate = (update) => {
+        if (!update) return;
+        const curEmgId = assignmentRef.current?.emergency_id || assignmentRef.current?.emergencyId;
+        const upEmgId = update.emergencyId || update.emergency_id;
+        if (curEmgId && upEmgId && String(upEmgId) !== String(curEmgId)) return;
+
         if (update.role === 'citizen') {
           const patLat = update.lat !== undefined ? update.lat : update.latitude;
           const patLng = update.lng !== undefined ? update.lng : update.longitude;
@@ -218,59 +345,45 @@ export default function AmbulanceApp() {
             }) : prev);
           }
         }
-        if (update.eta !== undefined || update.eta_seconds !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            etaMins: update.eta !== undefined ? update.eta : Math.max(1, Math.round(update.eta_seconds / 60)),
-            etaSeconds: update.eta_seconds ?? prev.etaSeconds
-          }));
+        if (Array.isArray(update.route_geometry) && update.route_geometry.length >= 2) {
+          const pts = normalizeRoutePoints(update.route_geometry);
+          if (pts.length >= 2) {
+            setRoadRoute(pts);
+            latestRouteRef.current = pts;
+            setRouteError(null);
+          }
         }
-        if (update.distance_km !== undefined || update.distanceKm !== undefined || update.distance_meters !== undefined) {
+        if (
+          update.eta !== undefined ||
+          update.eta_seconds !== undefined ||
+          update.distance_km !== undefined ||
+          update.distanceKm !== undefined ||
+          update.distance_meters !== undefined
+        ) {
           setRouteInfo(prev => ({
             ...prev,
+            totalDistanceKm: update.total_distance_km ?? prev.totalDistanceKm,
+            totalDistanceMeters: update.total_distance_meters ?? prev.totalDistanceMeters,
+            etaMins: update.eta !== undefined ? update.eta : (update.eta_seconds !== undefined ? Math.max(1, Math.round(update.eta_seconds / 60)) : prev.etaMins),
+            etaSeconds: update.eta_seconds ?? prev.etaSeconds,
             distanceKm: update.distance_km ?? update.distanceKm ?? prev.distanceKm,
             distanceMeters: update.distance_meters ?? update.distanceMeters ?? prev.distanceMeters
           }));
         }
-      });
+      };
 
-      newSocket.on('ambulance:location:updated', (update) => {
-        if (update.eta !== undefined || update.eta_seconds !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            etaMins: update.eta !== undefined ? update.eta : Math.max(1, Math.round(update.eta_seconds / 60)),
-            etaSeconds: update.eta_seconds ?? prev.etaSeconds
-          }));
-        }
-        if (update.distance_km !== undefined || update.distanceKm !== undefined || update.distance_meters !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            distanceKm: update.distance_km ?? update.distanceKm ?? prev.distanceKm,
-            distanceMeters: update.distance_meters ?? update.distanceMeters ?? prev.distanceMeters
-          }));
-        }
-      });
+      newSocket.on('location_broadcast', handleBroadcastUpdate);
+      newSocket.on('ambulance:location:updated', handleBroadcastUpdate);
+      newSocket.on('ambulance_update', handleBroadcastUpdate);
 
-      newSocket.on('ambulance_update', (update) => {
-        if (update.eta !== undefined || update.eta_seconds !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            etaMins: update.eta !== undefined ? update.eta : Math.max(1, Math.round(update.eta_seconds / 60)),
-            etaSeconds: update.eta_seconds ?? prev.etaSeconds
-          }));
-        }
-        if (update.distance_km !== undefined || update.distanceKm !== undefined || update.distance_meters !== undefined) {
-          setRouteInfo(prev => ({
-            ...prev,
-            distanceKm: update.distance_km ?? update.distanceKm ?? prev.distanceKm,
-            distanceMeters: update.distance_meters ?? update.distanceMeters ?? prev.distanceMeters
-          }));
-        }
-      });
-      
-      return () => newSocket.close();
+      return () => {
+        setSocketStatus('disconnected');
+        newSocket.close();
+      };
+    } else {
+      setSocketStatus('disconnected');
     }
-  }, [isLoggedIn, ambulanceId, myLocation?.lat, myLocation?.lng]);
+  }, [isLoggedIn, ambulanceId, requestDeviceGps]);
 
   // Genuine Real-Time Browser GPS Tracking via Reusable Hook
   const {
@@ -287,12 +400,144 @@ export default function AmbulanceApp() {
     trackingToken: assignment?.tracking_token || assignment?.trackingToken,
     status,
     enabled: isLoggedIn,
-    transmissionInterval: 2500,
-    minDistanceMeters: 3.0,
-    onLocationUpdate: ({ location }) => {
+    transmissionInterval: 2000,
+    minDistanceMeters: 1.0,
+    onLocationUpdate: ({ location, timestamp }) => {
       setMyLocation(location);
+      if (timestamp) setLastGpsTime(timestamp);
     }
   });
+
+  const activeOrigin = myLocation || assignment?.ambulance?.location;
+  const activeDestination = status === 'en_route_to_hospital' ? assignment?.hospital?.location : assignment?.patient_location;
+
+  // Dynamic OSRM Road Routing with Deviation Detection & Polyline Remaining Metrics
+  useEffect(() => {
+    const isActiveTrip = assignment && (status === 'assigned' || status === 'en_route_to_patient' || status === 'en_route_to_hospital');
+    if (!isActiveTrip || !activeOrigin?.lat || !activeOrigin?.lng || !activeDestination?.lat || !activeDestination?.lng) {
+      return;
+    }
+
+    const phaseChanged = lastFetchPhaseRef.current && lastFetchPhaseRef.current !== status && (status === 'en_route_to_hospital' || status === 'en_route_to_patient');
+    const destMovedM = lastFetchDestRef.current
+      ? haversineMeters(lastFetchDestRef.current.lat, lastFetchDestRef.current.lng, activeDestination.lat, activeDestination.lng)
+      : 0;
+
+    let deviationM = null;
+    if (!phaseChanged && destMovedM < 30 && roadRoute.length >= 2) {
+      const analysis = analyzePositionOnPolyline(activeOrigin, roadRoute);
+      if (analysis) {
+        deviationM = analysis.deviationMeters;
+        if (deviationM <= 65) {
+          const remM = Math.max(10, Math.round(analysis.remainingMeters));
+          const remKm = Number((remM / 1000).toFixed(1));
+          setRouteInfo(prev => {
+            const totM = prev.totalDistanceMeters || Math.round(analysis.totalMeters) || remM;
+            const totS = prev.totalDurationSeconds || (prev.etaSeconds || Math.round((totM / 1000 / 35) * 3600));
+            const scaledS = Math.max(30, Math.round((remM / Math.max(1, totM)) * totS));
+            return {
+              ...prev,
+              distanceKm: remKm,
+              distanceMeters: remM,
+              etaMins: Math.max(1, Math.round(scaledS / 60)),
+              etaSeconds: scaledS
+            };
+          });
+        }
+      }
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastFetchTimeRef.current;
+    const movedM = lastFetchOriginRef.current
+      ? haversineMeters(lastFetchOriginRef.current.lat, lastFetchOriginRef.current.lng, activeOrigin.lat, activeOrigin.lng)
+      : 999;
+
+    const needsFetch =
+      roadRoute.length < 2 ||
+      phaseChanged ||
+      destMovedM >= 30 ||
+      (deviationM !== null && deviationM > 65 && elapsed >= 10000) ||
+      (elapsed >= 20000 && movedM >= 25);
+
+    if (!needsFetch || isFetchingRef.current) return;
+
+    isFetchingRef.current = true;
+    lastFetchTimeRef.current = now;
+    lastFetchOriginRef.current = { lat: activeOrigin.lat, lng: activeOrigin.lng };
+    lastFetchDestRef.current = { lat: activeDestination.lat, lng: activeDestination.lng };
+    lastFetchPhaseRef.current = status;
+
+    let cancelled = false;
+    setIsLoadingRoute(true);
+
+    fetchRoadRoute(activeOrigin, activeDestination, { backendUrl: API_BASE_URL, timeoutMs: 8000 })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.points.length >= 2) {
+          const hadRoute = roadRoute.length >= 2;
+          setRoadRoute(res.points);
+          latestRouteRef.current = res.points;
+          setRouteError(null);
+          setRouteInfo({
+            totalDistanceKm: res.distanceKm,
+            totalDistanceMeters: res.distanceMeters,
+            totalDurationSeconds: res.durationSeconds,
+            distanceKm: res.distanceKm,
+            distanceMeters: res.distanceMeters,
+            etaMins: res.etaMins,
+            etaSeconds: res.durationSeconds
+          });
+          if (!hadRoute || phaseChanged) setFitTrigger(n => n + 1);
+
+          if (socketRef.current && socketRef.current.connected && assignmentRef.current) {
+            const emgId = assignmentRef.current.emergency_id;
+            socketRef.current.emit('update_location', {
+              role: 'driver',
+              ambulanceId,
+              ambulance_id: ambulanceId,
+              emergencyId: emgId,
+              emergency_id: emgId,
+              tripId: `trip_${emgId}`,
+              lat: activeOrigin.lat,
+              lng: activeOrigin.lng,
+              latitude: activeOrigin.lat,
+              longitude: activeOrigin.lng,
+              route_geometry: res.points,
+              route_source: 'osrm',
+              distance_km: res.distanceKm,
+              total_distance_km: res.distanceKm,
+              eta: res.etaMins,
+              eta_seconds: res.durationSeconds,
+              timestamp: new Date().toISOString()
+            });
+          }
+        } else {
+          setRouteError(res.error || 'Road routing unavailable. Retrying...');
+          setTimeout(() => {
+            if (!cancelled) setRouteRetryNonce(n => n + 1);
+          }, 6000);
+        }
+      })
+      .finally(() => {
+        isFetchingRef.current = false;
+        if (!cancelled) setIsLoadingRoute(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    assignment?.emergency_id,
+    status,
+    activeOrigin?.lat,
+    activeOrigin?.lng,
+    activeDestination?.lat,
+    activeDestination?.lng,
+    roadRoute.length,
+    routeRetryNonce,
+    ambulanceId
+  ]);
 
   const respondToAssignment = async (accepted) => {
     try {
@@ -304,24 +549,53 @@ export default function AmbulanceApp() {
         });
       }
 
-      await fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/respond`, {
+      const resp = await fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/respond`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          accepted, 
+        body: JSON.stringify({
+          accepted,
           emergency_id: assignment.emergency_id,
           patient_location: assignment.patient_location,
           emergency_type: assignment.emergency_type,
           severity: assignment.severity,
           hospital: assignment.hospital,
-          eta: assignment.eta
+          eta: assignment.eta,
+          location: myLocation,
+          lat: myLocation?.lat,
+          lng: myLocation?.lng
         })
       });
-      
+      const respJson = resp.ok ? await resp.json() : null;
+
       if (accepted) {
+        if (respJson?.route_geometry && Array.isArray(respJson.route_geometry) && respJson.route_geometry.length >= 2) {
+          const pts = normalizeRoutePoints(respJson.route_geometry);
+          if (pts.length >= 2) {
+            setRoadRoute(pts);
+            latestRouteRef.current = pts;
+            setRouteError(null);
+          }
+        } else {
+          lastFetchTimeRef.current = 0;
+        }
+        if (respJson?.distance_km || respJson?.eta) {
+          setRouteInfo(prev => ({
+            ...prev,
+            totalDistanceKm: respJson.total_distance_km ?? respJson.distance_km ?? prev.totalDistanceKm,
+            totalDistanceMeters: respJson.total_distance_meters ?? respJson.distance_meters ?? prev.totalDistanceMeters,
+            distanceKm: respJson.distance_km ?? prev.distanceKm,
+            distanceMeters: respJson.distance_meters ?? prev.distanceMeters,
+            etaMins: respJson.eta ?? prev.etaMins,
+            etaSeconds: respJson.eta_seconds ?? prev.etaSeconds
+          }));
+        }
         setStatus('en_route_to_patient');
+        setIsFollowing(false);
+        setFitTrigger(n => n + 1);
       } else {
         setAssignment(null);
+        setRoadRoute([]);
+        latestRouteRef.current = [];
         setStatus('idle');
       }
     } catch (e) {
@@ -344,10 +618,19 @@ export default function AmbulanceApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus, emergency_id: assignment?.emergency_id })
       });
+      if (newStatus === 'en_route_to_hospital') {
+        setRoadRoute([]);
+        latestRouteRef.current = [];
+        lastFetchTimeRef.current = 0;
+        setFitTrigger(n => n + 1);
+      }
       setStatus(newStatus);
+      setIsFollowing(false);
       if (newStatus === 'arrived_at_hospital') {
         setTimeout(() => {
           setAssignment(null);
+          setRoadRoute([]);
+          latestRouteRef.current = [];
           setStatus('idle');
         }, 4000);
       }
@@ -356,63 +639,22 @@ export default function AmbulanceApp() {
     }
   };
 
-  // Step movement on desktop/simulator for live testing
-  const stepTowardsTarget = () => {
-    if (!assignment) return;
-    const target = status === 'en_route_to_patient' ? assignment.patient_location : assignment.hospital?.location;
-    if (!target) return;
-    
-    const latDiff = target.lat - myLocation.lat;
-    const lngDiff = target.lng - myLocation.lng;
-    const distTotal = Math.sqrt(latDiff * latDiff + lngDiff * lngDiff);
-    if (distTotal < 0.0006) {
-      if (status === 'en_route_to_patient') updateStatus('en_route_to_hospital');
-      else updateStatus('arrived_at_hospital');
-      return;
-    }
-    const stepRatio = Math.min(0.2, 0.0025 / distTotal);
-    const newLoc = {
-      lat: Number((myLocation.lat + latDiff * stepRatio).toFixed(6)),
-      lng: Number((myLocation.lng + lngDiff * stepRatio).toFixed(6))
-    };
-    setMyLocation(newLoc);
-    if (socket) {
-      const payload = {
-        ambulanceId,
-        ambulance_id: ambulanceId,
-        emergencyId: assignment.emergency_id,
-        emergency_id: assignment.emergency_id,
-        trackingToken: assignment.tracking_token || assignment.trackingToken,
-        latitude: newLoc.lat,
-        longitude: newLoc.lng,
-        location: newLoc,
-        accuracy: 5.0,
-        heading: 90,
-        speed: 35.0,
-        timestamp: new Date().toISOString(),
-        status
-      };
-      socket.emit('ambulance:location:update', payload);
-      socket.emit('driver_location_update', payload);
-    }
-  };
-
   const formatDriverCountdown = () => {
     if (status === 'arrived_at_hospital') return 'Arrived';
-    if (routeInfo.etaMins !== null && routeInfo.etaMins !== undefined) {
-      if (routeInfo.etaMins <= 1) return '< 1 min';
-      return `${routeInfo.etaMins} mins`;
-    }
-    return assignment?.eta ? `${assignment.eta} mins` : 'Calculating...';
+    return formatReadableEta(routeInfo.etaMins ?? assignment?.eta);
   };
 
   const formatDistance = () => {
     if (routeInfo.distanceKm !== null && routeInfo.distanceKm !== undefined) {
-      return routeInfo.distanceKm >= 1
-        ? `${routeInfo.distanceKm} km`
-        : `${routeInfo.distanceMeters || Math.round(routeInfo.distanceKm * 1000)} m`;
+      return formatDistanceDisplay(routeInfo.distanceKm, routeInfo.distanceMeters);
     }
-    return assignment?.distance ? `${assignment.distance} km` : 'Calculating...';
+    return assignment?.distance ? formatDistanceDisplay(assignment.distance, assignment.distance_meters) : 'Calculating...';
+  };
+
+  const formatTotalDistance = () => {
+    const totKm = routeInfo.totalDistanceKm ?? routeInfo.distanceKm ?? assignment?.total_distance_km ?? assignment?.distance;
+    const totM = routeInfo.totalDistanceMeters ?? routeInfo.distanceMeters ?? assignment?.total_distance_meters;
+    return formatDistanceDisplay(totKm, totM);
   };
 
   const renderStatusBadge = () => {
@@ -451,20 +693,22 @@ export default function AmbulanceApp() {
     );
   }
 
-  // Active route points
-  const activeDestination = status === 'en_route_to_patient' ? assignment?.patient_location : assignment?.hospital?.location;
-  const currentRouteWaypoints = activeDestination ? generateRoadWaypoints(myLocation, activeDestination) : [];
-
   return (
     <div style={{ fontFamily: "'Segoe UI', Tahoma, Geneva, Verdana, sans-serif", minHeight: '100vh', display: 'flex', flexDirection: 'column', background: '#f5f5f7', color: '#333' }}>
       {/* Top Navbar */}
-      <div style={{ padding: '16px 28px', background: 'white', borderBottom: '1px solid #eee', display: 'flex', justifyContent: 'space-between', alignItems: 'center', boxShadow: '0 2px 10px rgba(0,0,0,0.04)', position: 'sticky', top: 0, zIndex: 1000 }}>
+      <div style={{ padding: '14px 24px', background: 'white', borderBottom: '1px solid #eee', display: 'flex', justifyContent: 'space-between', alignItems: 'center', boxShadow: '0 2px 10px rgba(0,0,0,0.04)', position: 'sticky', top: 0, zIndex: 1000, flexWrap: 'wrap', gap: '10px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <span style={{ fontSize: '1.5rem' }}>🚑</span>
           <div>
             <span style={{ fontSize: '0.75rem', color: '#888', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Vehicle Unit</span>
-            <div style={{ fontSize: '1.25rem', color: '#d32f2f', fontWeight: 'bold' }}>{unitDisplayName}</div>
+            <div style={{ fontSize: '1.2rem', color: '#d32f2f', fontWeight: 'bold' }}>{unitDisplayName}</div>
           </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', background: '#0f172a', color: 'white', padding: '6px 14px', borderRadius: '20px', fontSize: '0.78rem', fontFamily: 'monospace' }}>
+          <span style={{ color: trackingStatus === 'live' ? '#4ade80' : '#facc15' }}>● {trackingStatus.toUpperCase()}</span>
+          <span>{activeOrigin ? `${activeOrigin.lat.toFixed(4)}, ${activeOrigin.lng.toFixed(4)}` : 'Locking GPS...'}</span>
+          <span style={{ color: socketStatus === 'connected' ? '#38bdf8' : '#fbbf24' }}>| {socketStatus === 'connected' ? 'Socket Live' : 'Reconnecting'}</span>
+          <span>| {lastGpsTime ? new Date(lastGpsTime).toLocaleTimeString() : 'Waiting'}</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           {renderStatusBadge()}
@@ -508,19 +752,21 @@ export default function AmbulanceApp() {
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginBottom: '22px' }}>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
                   <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Condition</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#d32f2f', marginTop: '4px' }}>{assignment.emergency_type}</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#d32f2f', marginTop: '4px' }}>{assignment.emergency_type} ({assignment.severity})</div>
                 </div>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Severity</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#ef6c00', marginTop: '4px' }}>{assignment.severity}</div>
+                  <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Road Distance & ETA</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#2e7d32', marginTop: '4px' }}>{formatDistance()} • {formatDriverCountdown()}</div>
+                </div>
+                <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
+                  <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Patient Coordinates</div>
+                  <div style={{ fontSize: '0.98rem', fontWeight: 'bold', color: '#0f172a', marginTop: '4px', fontFamily: 'monospace' }}>
+                    {assignment.patient_location ? `${assignment.patient_location.lat.toFixed(5)}, ${assignment.patient_location.lng.toFixed(5)}` : 'Acquired'}
+                  </div>
                 </div>
                 <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
                   <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Assigned Hospital</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#1565c0', marginTop: '4px' }}>{assignment.hospital?.name}</div>
-                </div>
-                <div style={{ background: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Estimated ETA</div>
-                  <div style={{ fontSize: '1.15rem', fontWeight: 'bold', color: '#2e7d32', marginTop: '4px' }}>{assignment.eta} mins</div>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 'bold', color: '#1565c0', marginTop: '4px' }}>{assignment.hospital?.name}</div>
                 </div>
               </div>
 
@@ -540,13 +786,30 @@ export default function AmbulanceApp() {
               </div>
             </div>
             
-            <div style={{ height: 380, borderRadius: 16, overflow: 'hidden', border: '1px solid #e0e0e0', boxShadow: '0 4px 16px rgba(0,0,0,0.06)' }}>
-              <MapContainer center={[assignment.patient_location.lat, assignment.patient_location.lng]} zoom={14} style={{ height: '100%', width: '100%' }}>
+            <div style={{ height: 380, borderRadius: 16, overflow: 'hidden', border: '1px solid #e0e0e0', boxShadow: '0 4px 16px rgba(0,0,0,0.06)', position: 'relative' }}>
+              <MapContainer center={activeOrigin ? [activeOrigin.lat, activeOrigin.lng] : [assignment.patient_location.lat, assignment.patient_location.lng]} zoom={13} style={{ height: '100%', width: '100%' }}>
                 <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-                <Marker position={[assignment.patient_location.lat, assignment.patient_location.lng]}>
+                <RouteBoundsFitter start={activeOrigin} end={assignment.patient_location} routePoints={roadRoute} fitTrigger={fitTrigger} />
+                {activeOrigin && (
+                  <Marker position={[activeOrigin.lat, activeOrigin.lng]} icon={createDriverAmbulanceIcon(telemetry.heading)}>
+                    <Popup>Your Ambulance ({activeOrigin.lat.toFixed(5)}, {activeOrigin.lng.toFixed(5)})</Popup>
+                  </Marker>
+                )}
+                <Marker position={[assignment.patient_location.lat, assignment.patient_location.lng]} icon={driverPatientIcon}>
                   <Popup>Patient Location</Popup>
                 </Marker>
+                {roadRoute.length >= 2 && (
+                  <>
+                    <Polyline positions={roadRoute} pathOptions={{ color: '#1a73e8', weight: 8, opacity: 0.35, lineCap: 'round', lineJoin: 'round' }} />
+                    <Polyline positions={roadRoute} pathOptions={{ color: '#2563eb', weight: 5, opacity: 0.95, lineCap: 'round', lineJoin: 'round' }} />
+                  </>
+                )}
               </MapContainer>
+              {isLoadingRoute && roadRoute.length === 0 && (
+                <div style={{ position: 'absolute', top: 12, left: 12, zIndex: 900, background: 'rgba(15,23,42,0.88)', color: 'white', padding: '6px 12px', borderRadius: '16px', fontSize: '0.82rem', fontWeight: 'bold' }}>
+                  🔄 Calculating driving route...
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -556,7 +819,7 @@ export default function AmbulanceApp() {
             {/* Mission status & action card */}
             <div style={{ padding: '22px 28px', background: 'white', borderRadius: '16px', border: '1px solid #eee', boxShadow: '0 4px 16px rgba(0,0,0,0.05)', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '16px' }}>
               <div>
-                <div style={{ fontSize: '0.85rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Current Mission Objective</div>
+                <div style={{ fontSize: '0.85rem', color: '#888', textTransform: 'uppercase', fontWeight: 'bold' }}>Current Mission Objective • {unitDisplayName}</div>
                 <div style={{ fontSize: '1.4rem', fontWeight: 'bold', color: status === 'en_route_to_patient' ? '#1565c0' : '#2e7d32', marginTop: '2px' }}>
                   {status === 'en_route_to_patient' ? '📍 Driving to Pick Up Patient' : `🏥 Transporting Patient to ${assignment.hospital.name}`}
                 </div>
@@ -566,13 +829,6 @@ export default function AmbulanceApp() {
               </div>
 
               <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <button 
-                  onClick={stepTowardsTarget}
-                  title="Simulate driving 250m closer towards destination"
-                  style={{ padding: '14px 20px', fontSize: 15, background: '#f8fafc', color: '#1e293b', border: '1px solid #cbd5e1', borderRadius: 12, cursor: 'pointer', fontWeight: 'bold' }}
-                >
-                  🚗 Test Move 250m
-                </button>
                 {status === 'en_route_to_patient' ? (
                   <button 
                     onClick={() => updateStatus('en_route_to_hospital')}
@@ -625,6 +881,9 @@ export default function AmbulanceApp() {
                   {telemetry.heading !== null && (
                     <span>🧭 Heading: <strong>{telemetry.heading}°</strong></span>
                   )}
+                  {lastGpsTime && (
+                    <span>🕒 Updated: <strong>{new Date(lastGpsTime).toLocaleTimeString()}</strong></span>
+                  )}
                 </div>
 
                 {errorMessage && (
@@ -654,64 +913,102 @@ export default function AmbulanceApp() {
             </div>
 
             {/* Live Navigation Metrics Card */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px' }}>
               <div style={{ background: 'white', padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', borderLeft: '4px solid #2563eb', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
-                <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Live Road ETA</div>
-                <div style={{ fontSize: '1.4rem', fontWeight: 'bold', color: '#1e40af', marginTop: '4px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Live Road ETA</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 'bold', color: '#1e40af', marginTop: '4px' }}>
                   ⏱️ {formatDriverCountdown()}
                 </div>
               </div>
               <div style={{ background: 'white', padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', borderLeft: '4px solid #059669', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
-                <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Remaining Distance</div>
-                <div style={{ fontSize: '1.4rem', fontWeight: 'bold', color: '#065f46', marginTop: '4px' }}>
-                  📏 {formatDistance()}
+                <div style={{ fontSize: '0.78rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Remaining / Total</div>
+                <div style={{ fontSize: '1.25rem', fontWeight: 'bold', color: '#065f46', marginTop: '4px' }}>
+                  📏 {formatDistance()} <span style={{ fontSize: '0.85rem', color: '#64748b' }}>/ {formatTotalDistance()}</span>
                 </div>
               </div>
-              <div style={{ background: 'white', padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', borderLeft: '4px solid #d97706', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
-                <div style={{ fontSize: '0.8rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Navigation Stream</div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 'bold', color: '#92400e', marginTop: '6px' }}>
-                  🚦 Google Maps Blue Route
+              <div style={{ background: 'white', padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', borderLeft: '4px solid #0284c7', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Ambulance GPS</div>
+                <div style={{ fontSize: '0.95rem', fontWeight: 'bold', color: '#0f172a', marginTop: '6px', fontFamily: 'monospace' }}>
+                  {activeOrigin ? `${activeOrigin.lat.toFixed(5)}, ${activeOrigin.lng.toFixed(5)}` : 'Waiting'}
+                </div>
+              </div>
+              <div style={{ background: 'white', padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', borderLeft: '4px solid #ef4444', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 'bold' }}>Patient Coordinates</div>
+                <div style={{ fontSize: '0.95rem', fontWeight: 'bold', color: '#991b1b', marginTop: '6px', fontFamily: 'monospace' }}>
+                  {assignment.patient_location ? `${assignment.patient_location.lat.toFixed(5)}, ${assignment.patient_location.lng.toFixed(5)}` : '—'}
                 </div>
               </div>
             </div>
 
+            {routeError && (
+              <div style={{ background: '#fffbeb', border: '1px solid #f59e0b', color: '#92400e', padding: '10px 16px', borderRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.88rem', fontWeight: 600 }}>
+                <span>⚠️ {routeError}</span>
+                <button
+                  onClick={() => { lastFetchTimeRef.current = 0; setRouteRetryNonce(n => n + 1); }}
+                  style={{ background: '#d97706', color: 'white', border: 'none', padding: '5px 12px', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold', fontSize: '0.8rem' }}
+                >
+                  Retry Route
+                </button>
+              </div>
+            )}
+
             {/* Map Card */}
-            <div style={{ height: '540px', borderRadius: '16px', overflow: 'hidden', border: '1px solid #e0e0e0', boxShadow: '0 4px 20px rgba(0,0,0,0.07)' }}>
+            <div style={{ height: '540px', borderRadius: '16px', overflow: 'hidden', border: '1px solid #e0e0e0', boxShadow: '0 4px 20px rgba(0,0,0,0.07)', position: 'relative' }}>
               <MapContainer 
-                center={myLocation ? [myLocation.lat, myLocation.lng] : [assignment.patient_location.lat, assignment.patient_location.lng]} 
+                center={activeOrigin ? [activeOrigin.lat, activeOrigin.lng] : [assignment.patient_location.lat, assignment.patient_location.lng]} 
                 zoom={13} 
                 style={{ height: '100%', width: '100%' }}
               >
                 <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-                {myLocation && <MapRecenter center={[myLocation.lat, myLocation.lng]} />}
-                {myLocation && (
-                  <Marker position={[myLocation.lat, myLocation.lng]}>
-                    <Popup>Ambulance (Your Current Position)</Popup>
+                <RouteBoundsFitter start={activeOrigin} end={activeDestination} routePoints={roadRoute} fitTrigger={fitTrigger} disabled={isFollowing} />
+                {activeOrigin && <MapRecenter center={[activeOrigin.lat, activeOrigin.lng]} enabled={isFollowing} onUserDrag={() => setIsFollowing(false)} />}
+                {activeOrigin && (
+                  <Marker position={[activeOrigin.lat, activeOrigin.lng]} icon={createDriverAmbulanceIcon(telemetry.heading)}>
+                    <Popup>Ambulance ({activeOrigin.lat.toFixed(5)}, {activeOrigin.lng.toFixed(5)})</Popup>
                   </Marker>
                 )}
                 {assignment?.patient_location && (
-                  <Marker position={[assignment.patient_location.lat, assignment.patient_location.lng]}>
+                  <Marker position={[assignment.patient_location.lat, assignment.patient_location.lng]} icon={driverPatientIcon}>
                     <Popup>Patient Location</Popup>
                   </Marker>
                 )}
                 {assignment?.hospital?.location && (
-                  <Marker position={[assignment.hospital.location.lat, assignment.hospital.location.lng]}>
+                  <Marker position={[assignment.hospital.location.lat, assignment.hospital.location.lng]} icon={driverHospitalIcon}>
                     <Popup>{assignment.hospital.name}</Popup>
                   </Marker>
                 )}
-                {currentRouteWaypoints.length > 0 && (
+                {roadRoute.length >= 2 && (
                   <>
                     <Polyline 
-                      positions={currentRouteWaypoints} 
-                      pathOptions={{ color: '#1a73e8', weight: 8, opacity: 0.35, lineCap: 'round', lineJoin: 'round' }} 
+                      positions={roadRoute} 
+                      pathOptions={{ color: '#1a73e8', weight: 9, opacity: 0.35, lineCap: 'round', lineJoin: 'round' }} 
                     />
                     <Polyline 
-                      positions={currentRouteWaypoints} 
+                      positions={roadRoute} 
                       pathOptions={{ color: '#2563eb', weight: 5, opacity: 0.95, lineCap: 'round', lineJoin: 'round' }} 
                     />
                   </>
                 )}
               </MapContainer>
+              {isLoadingRoute && (
+                <div style={{ position: 'absolute', top: '14px', left: '14px', zIndex: 1000, background: 'rgba(15, 23, 42, 0.88)', color: 'white', padding: '8px 14px', borderRadius: '20px', fontSize: '0.82rem', fontWeight: 'bold' }}>
+                  🔄 Calculating driving road route...
+                </div>
+              )}
+              <div style={{ position: 'absolute', bottom: '20px', right: '20px', zIndex: 1000, display: 'flex', gap: '10px' }}>
+                <button
+                  onClick={() => { setIsFollowing(false); setFitTrigger(n => n + 1); }}
+                  style={{ background: !isFollowing ? '#0f172a' : 'white', color: !isFollowing ? 'white' : '#1e293b', border: '1px solid #cbd5e1', borderRadius: '24px', padding: '10px 16px', fontWeight: 'bold', fontSize: '0.85rem', cursor: 'pointer', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }}
+                >
+                  🗺️ Fit Full Route
+                </button>
+                <button
+                  onClick={() => setIsFollowing(true)}
+                  style={{ background: isFollowing ? '#2563eb' : 'white', color: isFollowing ? 'white' : '#2563eb', border: '1px solid #2563eb', borderRadius: '24px', padding: '10px 16px', fontWeight: 'bold', fontSize: '0.85rem', cursor: 'pointer', boxShadow: '0 4px 12px rgba(37,99,235,0.25)' }}
+                >
+                  🎯 {isFollowing ? 'Following Vehicle' : 'Follow Vehicle'}
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -939,12 +939,9 @@ def predict_eta(distance_km, traffic_factor=0.3, time_of_day=0.3):
         time_delay = base_time * time_of_day * 0.1
         total_time = base_time + traffic_delay + time_delay
 
-    # Realistic bounds for Bhatkal: minimum 1 minute, maximum 15 minutes for local distances
-    # For longer distances (to Murdeshwar/Kundapur), can be up to 45 minutes
-    if distance_km > 20:  # Long distance (to other towns)
-        return max(15, min(45, int(total_time)))
-    else:  # Local Bhatkal area
-        return max(1, min(15, int(total_time)))
+    # Safety guardrail matching the [1, 90] minute operational domain without
+    # artificially clipping congested 7-20 km local trips at 15 minutes.
+    return max(1, min(90, int(round(total_time))))
 
 def calculate_distance(loc1, loc2):
     """Calculate distance between two coordinates in km"""
@@ -1124,10 +1121,6 @@ def handle_emergency():
         'driver_status': 'notified'
     })
     
-    # Calculate ETA with realistic factors for Bhatkal/Mangalore
-    distance_to_patient = calculate_distance(nearest_ambulance['location'], patient_location)
-    distance_to_hospital = calculate_distance(patient_location, best_hospital['location'])
-    
     # Current time factor for traffic
     current_hour = datetime.now().hour
     if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:  # School/work hours
@@ -1136,22 +1129,30 @@ def handle_emergency():
         time_factor = 0.2  # Light traffic
     else:  # Night/early morning
         time_factor = 0.1  # Very light traffic
-    
+
     # Real-time traffic factor
     traffic_factor = get_traffic_factor(nearest_ambulance['location'], best_hospital['location'])
-    
-    eta_to_patient = predict_eta(distance_to_patient, traffic_factor, time_factor)
-    eta_to_hospital = predict_eta(distance_to_hospital, traffic_factor, time_factor)
+
+    # Compute genuine road routes + ML Random Forest estimates (preserving ML research pipeline)
+    patient_leg = compute_leg_routing_metrics(nearest_ambulance['location'], patient_location, traffic_factor, time_factor)
+    hospital_leg = compute_leg_routing_metrics(patient_location, best_hospital['location'], traffic_factor, time_factor)
+
+    distance_to_patient = patient_leg['distance_km']
+    distance_to_patient_m = patient_leg['distance_meters']
+    eta_to_patient = patient_leg['eta_minutes']
+    eta_to_patient_s = patient_leg['duration_seconds']
+    ml_eta_to_patient = patient_leg['ml_eta_minutes']
+
+    distance_to_hospital = hospital_leg['distance_km']
+    eta_to_hospital = hospital_leg['eta_minutes']
     total_eta = eta_to_patient + eta_to_hospital
-    distance_to_patient_m = int(round(distance_to_patient * 1000.0))
-    eta_to_patient_s = int(round(eta_to_patient * 60))
-    
+
     # Get emergency details
     emergency_details = emergency_requirements.get(emergency_type, {})
-    
+
     # Get AI suggestions
     suggestions = ai_suggestions.get(emergency_type, {})
-    
+
     trip_id = f"trip_{emergency_id}"
     response = {
         'emergency_id': emergency_id,
@@ -1175,16 +1176,23 @@ def handle_emergency():
         'patient_location': patient_location,
         'eta': eta_to_patient,
         'eta_seconds': eta_to_patient_s,
+        'ml_eta': ml_eta_to_patient,
         'total_eta': total_eta,
-        'distance': round(distance_to_patient, 2),
-        'distance_km': round(distance_to_patient, 2),
+        'distance': distance_to_patient,
+        'distance_km': distance_to_patient,
         'distance_meters': distance_to_patient_m,
-        'distance_to_hospital': round(distance_to_hospital, 2),
+        'total_distance_km': distance_to_patient,
+        'total_distance_meters': distance_to_patient_m,
+        'distance_to_hospital': distance_to_hospital,
+        'route_geometry': patient_leg['route_geometry'],
+        'hospital_route_geometry': hospital_leg['route_geometry'],
+        'route_source': patient_leg['route_source'],
         'ai_suggestions': suggestions,
         'hospital_scores': hospital_scores,
         'rejected_hospitals': []
     }
 
+    now_epoch = time.time()
     # Record active emergency in memory
     ACTIVE_EMERGENCIES[emergency_id] = {
         'emergency_id': emergency_id,
@@ -1205,10 +1213,18 @@ def handle_emergency():
         'driver_status': 'notified',
         'eta': eta_to_patient,
         'eta_seconds': eta_to_patient_s,
-        'distance_km': round(distance_to_patient, 2),
+        'ml_eta': ml_eta_to_patient,
+        'distance_km': distance_to_patient,
         'distance_meters': distance_to_patient_m,
+        'total_distance_km': distance_to_patient,
+        'total_distance_meters': distance_to_patient_m,
+        'total_duration_seconds': eta_to_patient_s,
         'remaining_distance_meters': distance_to_patient_m,
         'remaining_eta_seconds': eta_to_patient_s,
+        'route_geometry': patient_leg['route_geometry'],
+        'hospital_route_geometry': hospital_leg['route_geometry'],
+        'route_source': patient_leg['route_source'],
+        'last_route_fetch_ts': now_epoch,
         'tracking': {
             'status': 'waiting',
             'latest_location': {
@@ -1219,16 +1235,16 @@ def handle_emergency():
                 'speed': None
             },
             'device_timestamp': None,
-            'server_timestamp': time.time(),
+            'server_timestamp': now_epoch,
             'last_update_iso': get_utc_iso()
         }
     }
 
     # Notify destination hospital portal in real time
     hosp_tot_dist = round(distance_to_patient + distance_to_hospital, 2)
-    hosp_tot_dist_m = int(round(hosp_tot_dist * 1000.0))
-    hosp_tot_eta = eta_to_patient + max(1, round(distance_to_hospital * 2.0))
-    hosp_tot_eta_s = hosp_tot_eta * 60
+    hosp_tot_dist_m = int(round(distance_to_patient_m + hospital_leg['distance_meters']))
+    hosp_tot_eta = total_eta
+    hosp_tot_eta_s = int(round(eta_to_patient_s + hospital_leg['duration_seconds']))
 
     hospital_payload = {
         'emergency_id': emergency_id,
@@ -1251,6 +1267,8 @@ def handle_emergency():
         'distance_meters': hosp_tot_dist_m,
         'eta': hosp_tot_eta,
         'eta_seconds': hosp_tot_eta_s,
+        'route_geometry': patient_leg['route_geometry'],
+        'route_source': patient_leg['route_source'],
         'status': 'Ambulance Dispatched'
     }
     socketio.emit('hospital_new_emergency', hospital_payload, room=f"hospital:{best_hospital['id']}")
@@ -1461,28 +1479,233 @@ def get_ambulances():
     return jsonify(fetch_ambulances())
 
 _osrm_cache = {}
+OSRM_CACHE_TTL_SECONDS = 60.0
+
+
+def _haversine_meters(lat1, lng1, lat2, lng2):
+    """Fast great-circle distance in meters."""
+    if lat1 == lat2 and lng1 == lng2:
+        return 0.0
+    r = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = (math.sin(dphi / 2.0) ** 2) + math.cos(phi1) * math.cos(phi2) * (math.sin(dlambda / 2.0) ** 2)
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _normalize_route_points(route_points):
+    """Normalize route geometry into [{'lat': float, 'lng': float}, ...]."""
+    if not route_points or not isinstance(route_points, list):
+        return []
+    normalized = []
+    for pt in route_points:
+        if isinstance(pt, dict):
+            lat = pt.get('lat') if pt.get('lat') is not None else pt.get('latitude')
+            lng = pt.get('lng') if pt.get('lng') is not None else pt.get('longitude')
+        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            lat, lng = pt[0], pt[1]
+        else:
+            continue
+        ok, lat_f, lng_f = validate_coordinates(lat, lng)
+        if ok:
+            normalized.append({'lat': lat_f, 'lng': lng_f})
+    return normalized
+
+
+def _project_point_to_segment(px, py, ax, ay, bx, by):
+    """Project point (px, py) onto segment AB in local planar meters; return (t, sq_dist, proj_x, proj_y)."""
+    abx = bx - ax
+    aby = by - ay
+    ab_len_sq = abx * abx + aby * aby
+    if ab_len_sq <= 1e-9:
+        dx = px - ax
+        dy = py - ay
+        return 0.0, dx * dx + dy * dy, ax, ay
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab_len_sq))
+    proj_x = ax + t * abx
+    proj_y = ay + t * aby
+    dx = px - proj_x
+    dy = py - proj_y
+    return t, dx * dx + dy * dy, proj_x, proj_y
+
+
+def analyze_position_on_route(point, route_points):
+    """Compute closest perpendicular distance to polyline and remaining road distance (meters)."""
+    pts = _normalize_route_points(route_points)
+    if len(pts) < 2 or not isinstance(point, dict):
+        return None, None
+    ok, plat, plng = validate_coordinates(point.get('lat'), point.get('lng'))
+    if not ok:
+        return None, None
+
+    # Local equirectangular projection in meters centered around the point
+    m_per_deg_lat = 111320.0
+    m_per_deg_lng = max(1000.0, 111320.0 * math.cos(math.radians(plat)))
+
+    # Precompute cumulative segment lengths along polyline
+    seg_lengths = []
+    for i in range(len(pts) - 1):
+        seg_lengths.append(_haversine_meters(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng']))
+    total_len = sum(seg_lengths)
+
+    best_sq = float('inf')
+    best_seg_idx = 0
+    best_t = 0.0
+    px, py = 0.0, 0.0
+
+    for i in range(len(pts) - 1):
+        ax = (pts[i]['lng'] - plng) * m_per_deg_lng
+        ay = (pts[i]['lat'] - plat) * m_per_deg_lat
+        bx = (pts[i + 1]['lng'] - plng) * m_per_deg_lng
+        by = (pts[i + 1]['lat'] - plat) * m_per_deg_lat
+        t, sq_d, _, _ = _project_point_to_segment(px, py, ax, ay, bx, by)
+        if sq_d < best_sq:
+            best_sq = sq_d
+            best_seg_idx = i
+            best_t = t
+
+    deviation_m = math.sqrt(best_sq)
+    traversed_m = sum(seg_lengths[:best_seg_idx]) + best_t * seg_lengths[best_seg_idx]
+    remaining_m = max(0.0, total_len - traversed_m)
+    return deviation_m, remaining_m
+
+
 def fetch_osrm_route(start_loc, end_loc):
-    """Fetches real road geometry from OSRM with in-memory caching and fast 1.2s timeout."""
-    if calculate_distance(start_loc, end_loc) < 0.1:
+    """Fetch driving road geometry, distance (m), and duration (s) from OSRM with GeoJSON [lng,lat] -> {lat,lng} mapping."""
+    if not isinstance(start_loc, dict) or not isinstance(end_loc, dict):
         return None, None, None
-    cache_key = f"{round(start_loc['lat'], 4)},{round(start_loc['lng'], 4)}->{round(end_loc['lat'], 4)},{round(end_loc['lng'], 4)}"
-    if cache_key in _osrm_cache:
-        return _osrm_cache[cache_key]
+    ok_s, s_lat, s_lng = validate_coordinates(start_loc.get('lat'), start_loc.get('lng'))
+    ok_e, e_lat, e_lng = validate_coordinates(end_loc.get('lat'), end_loc.get('lng'))
+    if not (ok_s and ok_e):
+        return None, None, None
+
+    direct_m = _haversine_meters(s_lat, s_lng, e_lat, e_lng)
+    if direct_m < 20.0:
+        pts = [{'lat': s_lat, 'lng': s_lng}, {'lat': e_lat, 'lng': e_lng}]
+        return pts, max(1.0, direct_m), 10.0
+
+    cache_key = f"{round(s_lat, 4)},{round(s_lng, 4)}->{round(e_lat, 4)},{round(e_lng, 4)}"
+    cached = _osrm_cache.get(cache_key)
+    now = time.time()
+    if cached and (now - cached['ts'] < OSRM_CACHE_TTL_SECONDS):
+        return cached['result']
+
+    import urllib.request
+    import json as _json
+    import ssl
+
     try:
-        url = f"https://router.project-osrm.org/route/v1/driving/{start_loc['lng']},{start_loc['lat']};{end_loc['lng']},{end_loc['lat']}?overview=full&geometries=geojson"
-        req = urllib.request.Request(url, headers={'User-Agent': 'EmergencyApp/1.0'})
-        with urllib.request.urlopen(req, timeout=1.2) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            if data.get('routes') and len(data['routes']) > 0:
-                coords = data['routes'][0]['geometry']['coordinates']
-                dist_m = data['routes'][0].get('distance', 0)
-                dur_s = data['routes'][0].get('duration', 0)
-                result = ([{'lat': c[1], 'lng': c[0]} for c in coords], dist_m, dur_s)
-                _osrm_cache[cache_key] = result
-                return result
+        # OSRM expects longitude,latitude order; overview=full returns complete road turns
+        url = (
+            f"https://router.project-osrm.org/route/v1/driving/"
+            f"{s_lng},{s_lat};{e_lng},{e_lat}?overview=full&geometries=geojson"
+        )
+        req = urllib.request.Request(url, headers={'User-Agent': 'EmergencyApp/2.0'})
+        ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(req, context=ctx, timeout=6.0) as resp:
+            if resp.status != 200:
+                return None, None, None
+            data = _json.loads(resp.read().decode('utf-8'))
+            routes = data.get('routes') or []
+            if routes and routes[0].get('geometry', {}).get('coordinates'):
+                coords = routes[0]['geometry']['coordinates']
+                if len(coords) >= 2:
+                    points = [{'lat': float(c[1]), 'lng': float(c[0])} for c in coords]
+                    dist_m = float(routes[0].get('distance') or 0.0)
+                    dur_s = float(routes[0].get('duration') or 0.0)
+                    if dist_m <= 0.0:
+                        dist_m = sum(
+                            _haversine_meters(points[i]['lat'], points[i]['lng'], points[i + 1]['lat'], points[i + 1]['lng'])
+                            for i in range(len(points) - 1)
+                        )
+                    result = (points, dist_m, dur_s)
+                    _osrm_cache[cache_key] = {'ts': now, 'result': result}
+                    return result
     except Exception as e:
-        print(f"[OSRM Route Fast Fallback]: {e}")
+        print(f"[OSRM Route Error]: {e}")
     return None, None, None
+
+
+def compute_leg_routing_metrics(origin, destination, traffic_factor=0.15, time_factor=0.2):
+    """Compute OSRM driving route + distance + duration, keeping ML Random Forest ETA synchronized."""
+    pts, road_dist_m, road_dur_s = fetch_osrm_route(origin, destination)
+    if pts and road_dist_m is not None and road_dur_s is not None:
+        dist_km = road_dist_m / 1000.0
+        dist_m = int(round(road_dist_m))
+        ml_eta_mins = predict_eta(dist_km, traffic_factor, time_factor)
+        dur_s = max(30, int(round(road_dur_s)))
+        eta_mins = max(1, int(round(dur_s / 60.0)))
+        return {
+            'route_geometry': pts,
+            'route_source': 'osrm',
+            'distance_km': round(dist_km, 2),
+            'distance_meters': dist_m,
+            'duration_seconds': dur_s,
+            'eta_minutes': eta_mins,
+            'ml_eta_minutes': ml_eta_mins
+        }
+
+    # Graceful offline / routing-failure fallback (never emits fake geometry)
+    crow_km = calculate_distance(origin, destination)
+    est_road_km = max(0.05, crow_km * 1.25)
+    ml_eta_mins = predict_eta(est_road_km, traffic_factor, time_factor)
+    dur_s = max(30, int(round(ml_eta_mins * 60)))
+    return {
+        'route_geometry': None,
+        'route_source': 'unavailable',
+        'distance_km': round(est_road_km, 2),
+        'distance_meters': int(round(est_road_km * 1000.0)),
+        'duration_seconds': dur_s,
+        'eta_minutes': ml_eta_mins,
+        'ml_eta_minutes': ml_eta_mins
+    }
+
+
+@app.route('/api/route', methods=['GET', 'POST', 'OPTIONS'])
+def get_road_route():
+    """Proxy endpoint returning real OSRM driving geometry, road distance, and duration."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    if request.method == 'POST':
+        data = request.json or {}
+        origin = data.get('origin') or data.get('start')
+        dest = data.get('destination') or data.get('end')
+        if not origin and 'start_lat' in data and 'start_lng' in data:
+            origin = {'lat': data.get('start_lat'), 'lng': data.get('start_lng')}
+        if not dest and 'end_lat' in data and 'end_lng' in data:
+            dest = {'lat': data.get('end_lat'), 'lng': data.get('end_lng')}
+    else:
+        origin = {'lat': request.args.get('start_lat'), 'lng': request.args.get('start_lng')}
+        dest = {'lat': request.args.get('end_lat'), 'lng': request.args.get('end_lng')}
+
+    if not isinstance(origin, dict) or not isinstance(dest, dict):
+        return jsonify({'ok': False, 'error': 'origin and destination coordinates are required', 'source': 'invalid_input'}), 400
+    ok_s, s_lat, s_lng = validate_coordinates(origin.get('lat'), origin.get('lng'))
+    ok_e, e_lat, e_lng = validate_coordinates(dest.get('lat'), dest.get('lng'))
+    if not (ok_s and ok_e):
+        return jsonify({'ok': False, 'error': 'Invalid origin or destination coordinates', 'source': 'invalid_coordinates'}), 400
+
+    pts, dist_m, dur_s = fetch_osrm_route({'lat': s_lat, 'lng': s_lng}, {'lat': e_lat, 'lng': e_lng})
+    if not pts:
+        return jsonify({
+            'ok': False,
+            'source': 'unavailable',
+            'error': 'Road routing service temporarily unavailable or route not found'
+        }), 503
+
+    dist_km = round(dist_m / 1000.0, 2)
+    eta_mins = max(1, int(round(dur_s / 60.0)))
+    return jsonify({
+        'ok': True,
+        'source': 'osrm',
+        'points': pts,
+        'distance_meters': int(round(dist_m)),
+        'distance_km': dist_km,
+        'duration_seconds': int(round(dur_s)),
+        'eta_minutes': eta_mins
+    })
 
 # ============================================================
 # REAL-TIME GPS TRACKING & SOCKET.IO ENGINE
@@ -1537,38 +1760,89 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
         phase = 'to_patient'
         display_status = 'Ambulance Dispatched'
 
-    # Determine remaining dist/eta
+    # Determine road route + remaining dist/eta using genuine routing when target changes
     target = active.get('hospital_location') if (active and phase == 'to_hospital') else (active.get('patient_location') if active else None)
-    amb_loc = ambulance.get('location')
+    amb_loc = (active.get('ambulance_location') if active else None) or ambulance.get('location')
     remaining_dist = None
+    remaining_dist_m = None
     remaining_eta = None
-    if target and amb_loc and 'lat' in target and 'lng' in target and 'lat' in amb_loc and 'lng' in amb_loc:
-        remaining_dist = round(calculate_distance(amb_loc, target), 2)
-        remaining_eta = max(1, round(remaining_dist * 2.0))
+    remaining_eta_s = None
+    route_geom = active.get('route_geometry') if active else None
+    route_src = active.get('route_source', 'unavailable') if active else 'unavailable'
+
+    if phase != 'arrived' and target and amb_loc and 'lat' in target and 'lng' in target and 'lat' in amb_loc and 'lng' in amb_loc:
+        leg = compute_leg_routing_metrics(amb_loc, target)
+        remaining_dist = leg['distance_km']
+        remaining_dist_m = leg['distance_meters']
+        remaining_eta = leg['eta_minutes']
+        remaining_eta_s = leg['duration_seconds']
+        route_geom = leg['route_geometry']
+        route_src = leg['route_source']
+        if active:
+            active['route_geometry'] = route_geom
+            active['route_source'] = route_src
+            active['total_distance_km'] = remaining_dist
+            active['total_distance_meters'] = remaining_dist_m
+            active['total_duration_seconds'] = remaining_eta_s
+            active['distance_km'] = remaining_dist
+            active['distance_meters'] = remaining_dist_m
+            active['remaining_distance_meters'] = remaining_dist_m
+            active['eta'] = remaining_eta
+            active['eta_seconds'] = remaining_eta_s
+            active['remaining_eta_seconds'] = remaining_eta_s
+            active['ml_eta'] = leg['ml_eta_minutes']
+            active['last_route_fetch_ts'] = time.time()
+
+    eff_eta = 0 if phase == 'arrived' else (remaining_eta if remaining_eta is not None else (active.get('eta') if active else 5))
+    eff_eta_s = 0 if phase == 'arrived' else (remaining_eta_s if remaining_eta_s is not None else (eff_eta * 60))
+    eff_dist = 0.0 if phase == 'arrived' else (remaining_dist if remaining_dist is not None else (active.get('distance_km') if active else 2.0))
+    eff_dist_m = 0 if phase == 'arrived' else (remaining_dist_m if remaining_dist_m is not None else int(round(eff_dist * 1000.0)))
+    trip_id = f"trip_{emergency_id}" if emergency_id else None
 
     payload = {
+        'tripId': trip_id,
+        'trip_id': trip_id,
         'emergencyId': emergency_id,
         'emergency_id': emergency_id,
         'ambulanceId': ambulance_id,
         'ambulance_id': ambulance_id,
-        'location': ambulance.get('location'),
-        'latitude': ambulance.get('location', {}).get('lat'),
-        'longitude': ambulance.get('location', {}).get('lng'),
+        'role': 'driver',
+        'location': amb_loc,
+        'ambulance_location': amb_loc,
+        'ambulanceLocation': amb_loc,
+        'patient_location': active.get('patient_location') if active else None,
+        'hospital_location': active.get('hospital_location') if active else None,
+        'lat': amb_loc.get('lat') if isinstance(amb_loc, dict) else None,
+        'lng': amb_loc.get('lng') if isinstance(amb_loc, dict) else None,
+        'latitude': amb_loc.get('lat') if isinstance(amb_loc, dict) else None,
+        'longitude': amb_loc.get('lng') if isinstance(amb_loc, dict) else None,
         'status': display_status,
         'phase': phase,
-        'eta': 0 if phase == 'arrived' else (remaining_eta or (active.get('eta') if active else 5)),
-        'distanceKm': 0.0 if phase == 'arrived' else (remaining_dist or (active.get('distance_km') if active else 2.0)),
-        'distance_km': 0.0 if phase == 'arrived' else (remaining_dist or (active.get('distance_km') if active else 2.0)),
+        'eta': eff_eta,
+        'eta_seconds': eff_eta_s,
+        'distanceKm': eff_dist,
+        'distance_km': eff_dist,
+        'distanceMeters': eff_dist_m,
+        'distance_meters': eff_dist_m,
+        'total_distance_km': active.get('total_distance_km', eff_dist) if active else eff_dist,
+        'total_distance_meters': active.get('total_distance_meters', eff_dist_m) if active else eff_dist_m,
+        'route_geometry': route_geom,
+        'route_source': route_src,
         'isRealtime': True,
         'is_realtime': True,
         'timestamp': get_utc_iso()
     }
 
     if emergency_id:
+        socketio.emit('location_broadcast', payload, room=trip_id)
+        socketio.emit('location_broadcast', payload, room=f"emergency:{emergency_id}")
+        socketio.emit('ambulance:location:updated', payload, room=trip_id)
         socketio.emit('ambulance:location:updated', payload, room=f"emergency:{emergency_id}")
         socketio.emit('ambulance:location:updated', payload, room=f"emergency_{emergency_id}")
+        socketio.emit('ambulance_update', payload, room=trip_id)
         socketio.emit('ambulance_update', payload, room=f"emergency:{emergency_id}")
         socketio.emit('ambulance_update', payload, room=f"emergency_{emergency_id}")
+    socketio.emit('location_broadcast', payload, room=f"ambulance:{ambulance_id}")
     socketio.emit('ambulance:location:updated', payload, room=f"ambulance:{ambulance_id}")
     socketio.emit('ambulance:location:updated', payload, room=f"ambulance_{ambulance_id}")
 
@@ -1789,10 +2063,14 @@ def process_location_update(data):
     if 'ambulance' in active and isinstance(active['ambulance'], dict):
         active['ambulance']['location'] = {'lat': lat, 'lng': lng}
 
-    # Store route geometry if provided by driver routing engine
-    route_geom = data.get('route_geometry') or data.get('route')
-    if route_geom and isinstance(route_geom, list):
-        active['route_geometry'] = route_geom
+    # Store normalized route geometry only if none or explicitly refreshed by client
+    raw_route_geom = data.get('route_geometry') or data.get('route')
+    if raw_route_geom and isinstance(raw_route_geom, list) and len(raw_route_geom) >= 2:
+        norm_geom = _normalize_route_points(raw_route_geom)
+        if len(norm_geom) >= 2 and not active.get('route_geometry'):
+            active['route_geometry'] = norm_geom
+            if not active.get('route_source') or active.get('route_source') == 'unavailable':
+                active['route_source'] = data.get('route_source', 'osrm')
 
     # Determine Phase, target, ETA & remaining distance
     phase = active.get('phase', 'to_patient')
@@ -1814,6 +2092,8 @@ def process_location_update(data):
     remaining_dist_meters = None
     remaining_eta_seconds = None
     remaining_eta_minutes = None
+    route_recalculated = False
+    deviation_meters = None
 
     if is_stationary and active.get('remaining_distance_meters') is not None and active.get('remaining_eta_seconds') is not None:
         # Stationary: KEEP CONSTANT - Never tick down or reduce distance/ETA when stationary!
@@ -1822,41 +2102,84 @@ def process_location_update(data):
         remaining_eta_seconds = active['remaining_eta_seconds']
         remaining_eta_minutes = active.get('eta', max(1, round(remaining_eta_seconds / 60)))
     else:
-        # Moving or initial calculation: compute remaining distance along road
+        # Moving or initial calculation: check OSRM route deviation & compute road-polyline remaining distance
         if target and 'lat' in target and 'lng' in target:
-            crow_flies_km = calculate_distance({'lat': lat, 'lng': lng}, target)
-            road_dist_km = max(0.05, crow_flies_km * 1.25)
-            remaining_dist_km = round(road_dist_km, 2)
-            remaining_dist_meters = int(round(road_dist_km * 1000.0))
-
-            current_hour = datetime.now().hour
-            if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:
-                traffic_speed_kmh = 28.0
-            elif 10 <= current_hour <= 16:
-                traffic_speed_kmh = 35.0
+            cur_route = active.get('route_geometry')
+            if cur_route and len(cur_route) >= 2:
+                deviation_meters, poly_remaining_m = analyze_position_on_route({'lat': lat, 'lng': lng}, cur_route)
             else:
-                traffic_speed_kmh = 45.0
+                deviation_meters, poly_remaining_m = None, None
 
-            if speed is not None:
-                try:
-                    s_val = float(speed)
-                    actual_speed_kmh = (s_val * 3.6) if s_val < 50 else s_val
-                    if actual_speed_kmh >= 3.6:
-                        effective_speed_kmh = max(20.0, min(80.0, traffic_speed_kmh * 0.4 + actual_speed_kmh * 0.6))
-                    else:
+            last_fetch_ts = active.get('last_route_fetch_ts', 0.0)
+            needs_reroute = (
+                (deviation_meters is not None and deviation_meters > 75.0 and (now_time - last_fetch_ts) >= 12.0) or
+                (not cur_route and (now_time - last_fetch_ts) >= 15.0)
+            )
+            if needs_reroute:
+                active['last_route_fetch_ts'] = now_time
+                pts, road_m, dur_s = fetch_osrm_route({'lat': lat, 'lng': lng}, target)
+                if pts and road_m is not None:
+                    active['route_geometry'] = pts
+                    active['route_source'] = 'osrm'
+                    active['total_distance_km'] = round(road_m / 1000.0, 2)
+                    active['total_distance_meters'] = int(round(road_m))
+                    active['total_duration_seconds'] = max(30, int(round(dur_s)))
+                    poly_remaining_m = road_m
+                    route_recalculated = True
+
+            if poly_remaining_m is not None and active.get('route_source') == 'osrm':
+                remaining_dist_meters = max(10, int(round(poly_remaining_m)))
+                remaining_dist_km = round(remaining_dist_meters / 1000.0, 2)
+                tot_m = max(1.0, float(active.get('total_distance_meters') or remaining_dist_meters))
+                tot_dur_s = float(active.get('total_duration_seconds') or max(30.0, (remaining_dist_meters / 1000.0 / 35.0) * 3600.0))
+                osrm_remaining_s = max(30.0, (remaining_dist_meters / tot_m) * tot_dur_s)
+                if speed is not None and data.get('speed_unit') != 'legacy_mps':
+                    try:
+                        s_val = float(speed)
+                        actual_kmh = (s_val * 3.6) if (data.get('speed_unit') == 'mps') else s_val
+                        if actual_kmh >= 5.0:
+                            gps_eta_s = (remaining_dist_meters / 1000.0 / max(15.0, min(90.0, actual_kmh))) * 3600.0
+                            osrm_remaining_s = 0.7 * osrm_remaining_s + 0.3 * gps_eta_s
+                    except (ValueError, TypeError):
+                        pass
+                remaining_eta_seconds = max(30, int(round(osrm_remaining_s)))
+                remaining_eta_minutes = max(1, int(round(remaining_eta_seconds / 60.0)))
+            else:
+                crow_flies_km = calculate_distance({'lat': lat, 'lng': lng}, target)
+                road_dist_km = max(0.05, crow_flies_km * 1.25)
+                remaining_dist_km = round(road_dist_km, 2)
+                remaining_dist_meters = int(round(road_dist_km * 1000.0))
+
+                current_hour = datetime.now().hour
+                if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:
+                    traffic_speed_kmh = 28.0
+                elif 10 <= current_hour <= 16:
+                    traffic_speed_kmh = 35.0
+                else:
+                    traffic_speed_kmh = 45.0
+
+                if speed is not None:
+                    try:
+                        s_val = float(speed)
+                        actual_speed_kmh = (s_val * 3.6) if (data.get('speed_unit') == 'mps') else s_val
+                        if actual_speed_kmh >= 3.6:
+                            effective_speed_kmh = max(20.0, min(80.0, traffic_speed_kmh * 0.4 + actual_speed_kmh * 0.6))
+                        else:
+                            effective_speed_kmh = traffic_speed_kmh
+                    except (ValueError, TypeError):
                         effective_speed_kmh = traffic_speed_kmh
-                except (ValueError, TypeError):
+                else:
                     effective_speed_kmh = traffic_speed_kmh
-            else:
-                effective_speed_kmh = traffic_speed_kmh
 
-            remaining_eta_seconds = max(30, int(round((road_dist_km / effective_speed_kmh) * 3600.0)))
-            remaining_eta_minutes = max(1, int(round(remaining_eta_seconds / 60.0)))
+                remaining_eta_seconds = max(30, int(round((road_dist_km / effective_speed_kmh) * 3600.0)))
+                remaining_eta_minutes = max(1, int(round(remaining_eta_seconds / 60.0)))
 
             active['remaining_distance_meters'] = remaining_dist_meters
             active['remaining_eta_seconds'] = remaining_eta_seconds
             active['distance_km'] = remaining_dist_km
+            active['distance_meters'] = remaining_dist_meters
             active['eta'] = remaining_eta_minutes
+            active['eta_seconds'] = remaining_eta_seconds
         else:
             remaining_dist_km = active.get('distance_km', 2.0)
             remaining_dist_meters = int(remaining_dist_km * 1000)
@@ -1893,12 +2216,18 @@ def process_location_update(data):
         'stationary': is_stationary,
         'eta': remaining_eta_minutes,
         'eta_seconds': remaining_eta_seconds,
+        'ml_eta': active.get('ml_eta'),
         'distanceKm': remaining_dist_km,
         'distance_km': remaining_dist_km,
         'distanceMeters': remaining_dist_meters,
         'distance_meters': remaining_dist_meters,
+        'total_distance_km': active.get('total_distance_km', remaining_dist_km),
+        'total_distance_meters': active.get('total_distance_meters', remaining_dist_meters),
         'route_geometry': active.get('route_geometry'),
         'route': active.get('route_geometry'),
+        'route_source': active.get('route_source', 'unavailable'),
+        'route_recalculated': route_recalculated,
+        'deviation_meters': round(deviation_meters, 1) if deviation_meters is not None else None,
         'isRealtime': True,
         'is_realtime': True
     }
@@ -1969,19 +2298,21 @@ def handle_join_trip(data):
             or (amb and amb.get('location'))
             or active.get('ambulance_location')
             or active.get('patient_location')
-            or {'lat': 13.9780, 'lng': 74.5520}
         )
 
         target = active.get('hospital_location') if active.get('phase') == 'to_hospital' else active.get('patient_location')
         if (active.get('distance_km') is None or active.get('distance_km') == 0) and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
-            crow_km = calculate_distance(latest_loc, target)
-            road_km = round(max(0.05, crow_km * 1.25), 2)
-            road_m = int(round(road_km * 1000.0))
-            calc_eta_m = max(1, int(round((road_km / 35.0) * 60.0)))
-            active['distance_km'] = road_km
-            active['remaining_distance_meters'] = road_m
-            active['eta'] = calc_eta_m
-            active['remaining_eta_seconds'] = calc_eta_m * 60
+            leg = compute_leg_routing_metrics(latest_loc, target)
+            active['distance_km'] = leg['distance_km']
+            active['remaining_distance_meters'] = leg['distance_meters']
+            active['total_distance_km'] = leg['distance_km']
+            active['total_distance_meters'] = leg['distance_meters']
+            active['total_duration_seconds'] = leg['duration_seconds']
+            active['eta'] = leg['eta_minutes']
+            active['remaining_eta_seconds'] = leg['duration_seconds']
+            if leg['route_geometry']:
+                active['route_geometry'] = leg['route_geometry']
+                active['route_source'] = leg['route_source']
 
         dist_km = active.get('distance_km', 2.0)
         dist_m = active.get('remaining_distance_meters', int(dist_km * 1000))
@@ -2013,10 +2344,16 @@ def handle_join_trip(data):
             'eta': eta_m,
             'eta_seconds': eta_s,
             'etaSeconds': eta_s,
+            'ml_eta': active.get('ml_eta'),
             'distanceKm': dist_km,
             'distance_km': dist_km,
             'distance_meters': dist_m,
             'distanceMeters': dist_m,
+            'total_distance_km': active.get('total_distance_km', dist_km),
+            'total_distance_meters': active.get('total_distance_meters', dist_m),
+            'route_geometry': active.get('route_geometry'),
+            'hospital_route_geometry': active.get('hospital_route_geometry'),
+            'route_source': active.get('route_source', 'unavailable'),
             'trackingStatus': tracking_info.get('status', 'waiting'),
             'timestamp': tracking_info.get('last_update_iso') or get_utc_iso()
         }
@@ -2061,24 +2398,37 @@ def handle_update_location(data):
 
         active = ACTIVE_EMERGENCIES.get(clean_id)
         if active:
-            active['patient_location'] = {'lat': lat, 'lng': lng}
+            prev_pat = active.get('patient_location')
+            new_pat = {'lat': lat, 'lng': lng}
+            active['patient_location'] = new_pat
             amb_loc = active.get('ambulance_location') or active.get('tracking', {}).get('latest_location')
-            if amb_loc and 'lat' in amb_loc and 'lng' in amb_loc:
-                crow_flies = calculate_distance(amb_loc, {'lat': lat, 'lng': lng})
-                road_dist = max(0.05, crow_flies * 1.25)
-                dist = round(road_dist, 2)
-                dist_m = int(round(road_dist * 1000.0))
-                eta_s = max(30, int(round((road_dist / 35.0) * 3600.0)))
-                eta = max(1, int(round(eta_s / 60.0)))
-                active['remaining_distance_meters'] = dist_m
-                active['remaining_eta_seconds'] = eta_s
-                active['distance_km'] = dist
-                active['eta'] = eta
+            pat_moved_m = _haversine_meters(prev_pat['lat'], prev_pat['lng'], lat, lng) if (prev_pat and 'lat' in prev_pat) else 999.0
+
+            if active.get('phase', 'to_patient') == 'to_patient' and amb_loc and 'lat' in amb_loc and 'lng' in amb_loc:
+                if pat_moved_m >= 30.0 or not active.get('route_geometry'):
+                    leg = compute_leg_routing_metrics(amb_loc, new_pat)
+                    active['remaining_distance_meters'] = leg['distance_meters']
+                    active['remaining_eta_seconds'] = leg['duration_seconds']
+                    active['distance_km'] = leg['distance_km']
+                    active['distance_meters'] = leg['distance_meters']
+                    active['eta'] = leg['eta_minutes']
+                    active['eta_seconds'] = leg['duration_seconds']
+                    if leg['route_geometry']:
+                        active['route_geometry'] = leg['route_geometry']
+                        active['route_source'] = leg['route_source']
+                        active['total_distance_km'] = leg['distance_km']
+                        active['total_distance_meters'] = leg['distance_meters']
+                        active['total_duration_seconds'] = leg['duration_seconds']
+                    active['last_route_fetch_ts'] = time.time()
+                dist = active.get('distance_km', 2.0)
+                dist_m = active.get('remaining_distance_meters', int(dist * 1000))
+                eta = active.get('eta', 5)
+                eta_s = active.get('remaining_eta_seconds', eta * 60)
             else:
                 dist = active.get('distance_km', 2.0)
-                dist_m = int(dist * 1000)
+                dist_m = active.get('remaining_distance_meters', int(dist * 1000))
                 eta = active.get('eta', 5)
-                eta_s = eta * 60
+                eta_s = active.get('remaining_eta_seconds', eta * 60)
 
             broadcast_payload = {
                 'tripId': trip_room,
@@ -2090,16 +2440,20 @@ def handle_update_location(data):
                 'lng': lng,
                 'latitude': lat,
                 'longitude': lng,
-                'patient_location': {'lat': lat, 'lng': lng},
-                'patientLocation': {'lat': lat, 'lng': lng},
+                'patient_location': new_pat,
+                'patientLocation': new_pat,
                 'ambulance_location': active.get('ambulance_location'),
                 'ambulanceLocation': active.get('ambulance_location'),
                 'distance_km': dist,
                 'distanceKm': dist,
                 'distance_meters': dist_m,
                 'distanceMeters': dist_m,
+                'total_distance_km': active.get('total_distance_km', dist),
+                'total_distance_meters': active.get('total_distance_meters', dist_m),
                 'eta': eta,
                 'eta_seconds': eta_s,
+                'route_geometry': active.get('route_geometry'),
+                'route_source': active.get('route_source', 'unavailable'),
                 'timestamp': data.get('timestamp') or get_utc_iso()
             }
             socketio.emit('location_broadcast', broadcast_payload, room=trip_room)
@@ -2174,14 +2528,17 @@ def handle_tracking_subscribe(data):
 
     target = active.get('hospital_location') if active.get('phase') == 'to_hospital' else active.get('patient_location')
     if (active.get('distance_km') is None or active.get('distance_km') == 0) and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
-        crow_km = calculate_distance(latest_loc, target)
-        road_km = round(max(0.05, crow_km * 1.25), 2)
-        road_m = int(round(road_km * 1000.0))
-        calc_eta_m = max(1, int(round((road_km / 35.0) * 60.0)))
-        active['distance_km'] = road_km
-        active['remaining_distance_meters'] = road_m
-        active['eta'] = calc_eta_m
-        active['remaining_eta_seconds'] = calc_eta_m * 60
+        leg = compute_leg_routing_metrics(latest_loc, target)
+        active['distance_km'] = leg['distance_km']
+        active['remaining_distance_meters'] = leg['distance_meters']
+        active['total_distance_km'] = leg['distance_km']
+        active['total_distance_meters'] = leg['distance_meters']
+        active['total_duration_seconds'] = leg['duration_seconds']
+        active['eta'] = leg['eta_minutes']
+        active['remaining_eta_seconds'] = leg['duration_seconds']
+        if leg['route_geometry']:
+            active['route_geometry'] = leg['route_geometry']
+            active['route_source'] = leg['route_source']
 
     dist_km = active.get('distance_km', 2.0)
     dist_m = active.get('remaining_distance_meters', int(dist_km * 1000))
@@ -2208,10 +2565,16 @@ def handle_tracking_subscribe(data):
         'eta': eta_m,
         'eta_seconds': eta_s,
         'etaSeconds': eta_s,
+        'ml_eta': active.get('ml_eta'),
         'distanceKm': dist_km,
         'distance_km': dist_km,
         'distance_meters': dist_m,
         'distanceMeters': dist_m,
+        'total_distance_km': active.get('total_distance_km', dist_km),
+        'total_distance_meters': active.get('total_distance_meters', dist_m),
+        'route_geometry': active.get('route_geometry'),
+        'hospital_route_geometry': active.get('hospital_route_geometry'),
+        'route_source': active.get('route_source', 'unavailable'),
         'trackingStatus': tracking_status,
         'tracking_status': tracking_status,
         'timestamp': tracking_info.get('last_update_iso') or get_utc_iso(),
@@ -2409,9 +2772,15 @@ def notify_ambulance(ambulance, response):
         'hospital_name': hosp_name,
         'eta': eta,
         'eta_seconds': eta_s,
+        'ml_eta': response.get('ml_eta'),
         'distance': dist,
         'distance_km': dist,
         'distance_meters': dist_m,
+        'total_distance_km': response.get('total_distance_km', dist),
+        'total_distance_meters': response.get('total_distance_meters', dist_m),
+        'route_geometry': response.get('route_geometry'),
+        'hospital_route_geometry': response.get('hospital_route_geometry'),
+        'route_source': response.get('route_source', 'unavailable'),
         'ambulance': response.get('ambulance') or {'id': ambulance['id'], 'location': ambulance.get('location')},
         'ambulance_id': ambulance['id'],
         'ambulanceId': ambulance['id']
@@ -2517,7 +2886,22 @@ def ambulance_respond(ambulance_id):
             'status': 'accepted',
         })
         process_ambulance_status_change(ambulance_id, emergency_id, 'accepted')
-        return jsonify({'ok': True, 'status': 'accepted'})
+        active = ACTIVE_EMERGENCIES.get(emergency_id, {})
+        return jsonify({
+            'ok': True,
+            'status': 'accepted',
+            'emergency_id': emergency_id,
+            'route_geometry': active.get('route_geometry'),
+            'hospital_route_geometry': active.get('hospital_route_geometry'),
+            'route_source': active.get('route_source', 'unavailable'),
+            'distance_km': active.get('distance_km'),
+            'distance_meters': active.get('remaining_distance_meters'),
+            'total_distance_km': active.get('total_distance_km'),
+            'total_distance_meters': active.get('total_distance_meters'),
+            'eta': active.get('eta'),
+            'eta_seconds': active.get('remaining_eta_seconds'),
+            'ml_eta': active.get('ml_eta')
+        })
     else:
         # Rejected! Free up this ambulance
         update_ambulance_status(ambulance_id, {

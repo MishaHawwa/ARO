@@ -312,6 +312,7 @@ export function useLocationTracking({
           accuracy: parsedAccuracy,
           heading: effectiveHeading,
           speed: parsedSpeedKmh,
+          speed_unit: 'kmh',
           timestamp: isoTs,
           status: curStatus
         };

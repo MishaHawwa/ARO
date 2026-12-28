@@ -600,5 +600,253 @@ class TestRealTimeTracking(unittest.TestCase):
         self.assertIn('patient_location', last_bcast)
         self.assertEqual(last_bcast['ambulance_location']['lat'], real_lat2)
 
+    # ---------------------------------------------------------
+    # TEST SUITE G: Bhatkal <-> Honnavar Road Routing & Deviation
+    # ---------------------------------------------------------
+    @staticmethod
+    def _mock_osrm_urlopen_factory(captured_urls=None):
+        import io
+        from unittest.mock import MagicMock
+
+        # Multi-point GeoJSON [lng, lat] coastal highway corridor between Bhatkal & Honnavar
+        bhatkal_to_honnavar_coords = [
+            [74.5520, 13.9780],  # Bhatkal
+            [74.5410, 14.0150],  # Shirali bend
+            [74.5120, 14.0750],  # Murdeshwar turn
+            [74.4890, 14.1320],  # Manki
+            [74.4690, 14.2050],  # Kasarkod bridge
+            [74.4530, 14.2770],  # Honnavar
+        ]
+        rerouted_coords = [
+            [74.4940, 14.1320],
+            [74.5250, 14.0500],
+            [74.5565, 13.9745],
+        ]
+
+        def fake_urlopen(req, context=None, timeout=None):
+            url = req.full_url if hasattr(req, 'full_url') else str(req)
+            if captured_urls is not None:
+                captured_urls.append(url)
+            if 'router.project-osrm.org' in url:
+                # Reverse coordinates if request goes Honnavar -> Bhatkal
+                origin_part = url.split(';')[0]
+                is_honnavar_origin = '14.27' in origin_part or '14.28' in origin_part
+                if '74.494' in origin_part:
+                    coords = rerouted_coords
+                    dist_m, dur_s = 19800.0, 1450.0
+                else:
+                    coords = list(reversed(bhatkal_to_honnavar_coords)) if is_honnavar_origin else bhatkal_to_honnavar_coords
+                    dist_m, dur_s = 39420.0, 2840.0
+                body = json.dumps({
+                    'code': 'Ok',
+                    'routes': [{
+                        'distance': dist_m,
+                        'duration': dur_s,
+                        'geometry': {
+                            'type': 'LineString',
+                            'coordinates': coords
+                        }
+                    }]
+                }).encode('utf-8')
+                resp = MagicMock()
+                resp.status = 200
+                resp.read.return_value = body
+                resp.__enter__.return_value = resp
+                resp.__exit__.return_value = False
+                return resp
+            raise OSError("Simulated offline external service")
+
+        return fake_urlopen
+
+    def test_route_endpoint_geojson_parsing_and_coord_order(self):
+        """POST /api/route sends lng,lat to OSRM and returns Leaflet [lat,lng] road geometry + distance + duration."""
+        from unittest.mock import patch
+        import app as app_mod
+        app_mod._osrm_cache.clear()
+        captured = []
+
+        with patch('urllib.request.urlopen', side_effect=self._mock_osrm_urlopen_factory(captured)):
+            res = self.client.post('/api/route', json={
+                'origin': {'lat': 13.9780, 'lng': 74.5520},
+                'destination': {'lat': 14.2770, 'lng': 74.4530}
+            })
+
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'osrm')
+        self.assertEqual(data['distance_meters'], 39420)
+        self.assertEqual(data['distance_km'], 39.42)
+        self.assertEqual(data['duration_seconds'], 2840)
+        self.assertEqual(data['eta_minutes'], 47)
+        self.assertEqual(len(data['points']), 6)
+        # First point must be {lat: 13.978, lng: 74.552} (converted from [lng, lat])
+        self.assertAlmostEqual(data['points'][0]['lat'], 13.9780, places=4)
+        self.assertAlmostEqual(data['points'][0]['lng'], 74.5520, places=4)
+        # Verify OSRM URL used longitude,latitude order
+        osrm_urls = [u for u in captured if 'router.project-osrm.org' in u]
+        self.assertTrue(len(osrm_urls) == 1)
+        self.assertIn('74.552,13.978;74.453,14.277', osrm_urls[0])
+
+    def test_scenario_1_emergency_in_honnavar_ambulance_in_bhatkal(self):
+        """Scenario 1: Emergency in Honnavar + Ambulance in Bhatkal computes and broadcasts Bhatkal->Honnavar road route."""
+        from unittest.mock import patch
+        import app as app_mod
+        app_mod._osrm_cache.clear()
+        app_mod._ambulances_cache = {'data': None, 'time': 0}
+
+        # Mark Honnavar fleet busy so a Bhatkal ambulance is dispatched to Honnavar emergency
+        for a in app_mod.DEFAULT_AMBULANCES:
+            a['available'] = not a['id'].startswith('h1')
+            a['driver_status'] = 'busy' if a['id'].startswith('h1') else 'idle'
+
+        driver_sock = socketio.test_client(app)
+        bhatkal_amb_id = 'b1c0d054-8d8a-42d6-b4fc-aecfb77f0007'
+        driver_sock.emit('join_ambulance', {'ambulance_id': bhatkal_amb_id})
+        _ = driver_sock.get_received()
+
+        with patch('urllib.request.urlopen', side_effect=self._mock_osrm_urlopen_factory()):
+            res = self.client.post('/api/emergency', json={
+                'type': 'Accident',
+                'location': {'lat': 14.2770, 'lng': 74.4530}  # Honnavar
+            })
+            self.assertEqual(res.status_code, 200)
+            emg = res.get_json()
+
+            self.assertEqual(emg['route_source'], 'osrm')
+            self.assertTrue(len(emg['route_geometry']) >= 6)
+            self.assertEqual(emg['distance_km'], 39.42)
+            self.assertEqual(emg['eta'], 47)
+            self.assertIn('ml_eta', emg)
+
+            # Ambulance driver accepts from Bhatkal
+            acc_res = self.client.post(f"/api/ambulance/{emg['ambulance']['id']}/respond", json={
+                'accepted': True,
+                'emergency_id': emg['emergency_id'],
+                'lat': 13.9780,
+                'lng': 74.5520
+            })
+            self.assertEqual(acc_res.status_code, 200)
+            acc_json = acc_res.get_json()
+            self.assertEqual(acc_json['status'], 'accepted')
+            self.assertEqual(acc_json['route_source'], 'osrm')
+            self.assertTrue(len(acc_json['route_geometry']) >= 6)
+
+        # Verify driver received new_assignment with road route
+        driver_events = driver_sock.get_received()
+        assign_events = [e for e in driver_events if e['name'] == 'new_assignment']
+        self.assertTrue(len(assign_events) >= 1)
+        self.assertTrue(len(assign_events[0]['args'][0].get('route_geometry') or []) >= 6)
+
+        driver_sock.disconnect()
+        for a in app_mod.DEFAULT_AMBULANCES:
+            a['available'] = True
+            a['driver_status'] = 'idle'
+
+    def test_scenario_2_honnavar_to_bhatkal_movement_and_deviation_reroute(self):
+        """Scenario 2: Emergency in Bhatkal, Ambulance in Honnavar -> road progression + deviation triggers OSRM reroute."""
+        from unittest.mock import patch
+        import app as app_mod
+        app_mod._osrm_cache.clear()
+        app_mod._ambulances_cache = {'data': None, 'time': 0}
+
+        # Mark Bhatkal & Mangalore busy so Honnavar unit responds to Bhatkal emergency
+        for a in app_mod.DEFAULT_AMBULANCES:
+            a['available'] = a['id'].startswith('h1')
+            a['driver_status'] = 'idle' if a['id'].startswith('h1') else 'busy'
+
+        with patch('urllib.request.urlopen', side_effect=self._mock_osrm_urlopen_factory()):
+            res = self.client.post('/api/emergency', json={
+                'type': 'Stroke',
+                'location': {'lat': 13.9745, 'lng': 74.5565}  # Bhatkal
+            })
+            self.assertEqual(res.status_code, 200)
+            emg = res.get_json()
+            emg_id = emg['emergency_id']
+            amb_id = emg['ambulance']['id']
+            trip_id = emg['trip_id']
+
+            citizen_sock = socketio.test_client(app)
+            citizen_sock.emit('join_trip', {'tripId': trip_id})
+            _ = citizen_sock.get_received()
+
+            # Step 1: On-route movement past Murdeshwar turn along polyline
+            time.sleep(0.8)
+            now1 = time.time()
+            ok1, p1 = process_location_update({
+                'ambulance_id': amb_id,
+                'emergency_id': emg_id,
+                'latitude': 14.1320,
+                'longitude': 74.4890,
+                'speed': 48.0,
+                'speed_unit': 'kmh',
+                'timestamp': now1
+            })
+            self.assertTrue(ok1)
+            self.assertLess(p1['distance_meters'], p1['total_distance_meters'])
+            self.assertFalse(p1['route_recalculated'])
+
+            # Step 2: Ambulance deviates ~540m east off coastal highway polyline after throttle (~65 km/h in 30s)
+            ACTIVE_EMERGENCIES[emg_id]['last_route_fetch_ts'] = now1 - 20.0
+            time.sleep(0.8)
+            now2 = now1 + 30.0
+            ok2, p2 = process_location_update({
+                'ambulance_id': amb_id,
+                'emergency_id': emg_id,
+                'latitude': 14.1320,
+                'longitude': 74.4940,
+                'speed': 42.0,
+                'speed_unit': 'kmh',
+                'timestamp': now2
+            })
+            self.assertTrue(ok2)
+            self.assertTrue(p2['route_recalculated'])
+            self.assertGreater(p2['deviation_meters'], 75.0)
+            self.assertEqual(len(p2['route_geometry']), 3)
+
+            # Citizen received updated route geometry and dynamic ETA/distance
+            c_events = [e for e in citizen_sock.get_received() if e['name'] == 'location_broadcast']
+            self.assertTrue(len(c_events) >= 2)
+            self.assertTrue(c_events[-1]['args'][0]['route_recalculated'])
+
+            # Simulate socket disconnect & reconnect snapshot recovery
+            citizen_sock.disconnect()
+            citizen_sock_2 = socketio.test_client(app)
+            citizen_sock_2.emit('join_trip', {'tripId': trip_id})
+            rec2 = citizen_sock_2.get_received()
+            snap_events = [e for e in rec2 if e['name'] == 'tracking:initial_state']
+            self.assertTrue(len(snap_events) >= 1)
+            snap = snap_events[0]['args'][0]
+            self.assertEqual(len(snap['route_geometry']), 3)
+            self.assertEqual(snap['route_source'], 'osrm')
+
+            citizen_sock_2.disconnect()
+
+        for a in app_mod.DEFAULT_AMBULANCES:
+            a['available'] = True
+            a['driver_status'] = 'idle'
+
+    def test_route_endpoint_validation_and_unavailable_handling(self):
+        """POST /api/route rejects invalid coords with 400 and returns 503 when routing engine fails without fabricating lines."""
+        import app as app_mod
+        app_mod._osrm_cache.clear()
+
+        bad_res = self.client.post('/api/route', json={
+            'origin': {'lat': 999.0, 'lng': 74.55},
+            'destination': {'lat': 14.27, 'lng': 74.45}
+        })
+        self.assertEqual(bad_res.status_code, 400)
+        self.assertEqual(bad_res.get_json()['source'], 'invalid_coordinates')
+
+        fail_res = self.client.post('/api/route', json={
+            'origin': {'lat': 13.9780, 'lng': 74.5520},
+            'destination': {'lat': 14.2770, 'lng': 74.4530}
+        })
+        self.assertEqual(fail_res.status_code, 503)
+        fail_json = fail_res.get_json()
+        self.assertFalse(fail_json['ok'])
+        self.assertEqual(fail_json['source'], 'unavailable')
+        self.assertNotIn('points', fail_json)
+
 if __name__ == '__main__':
     unittest.main()
