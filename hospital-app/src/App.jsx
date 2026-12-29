@@ -128,11 +128,7 @@ function playClinicalChime() {
 }
 
 export default function App() {
-  const [hospitalToken, setHospitalToken] = useState(() => sessionStorage.getItem('hospital_auth_token') || '');
-  const [isUnlocked, setIsUnlocked] = useState(() =>
-    sessionStorage.getItem('hospital_passcode_verified') === 'true' &&
-    Boolean(sessionStorage.getItem('hospital_auth_token'))
-  );
+  const [isUnlocked, setIsUnlocked] = useState(() => sessionStorage.getItem('hospital_passcode_verified') === 'true');
   const [passcode, setPasscode] = useState('');
   const [passcodeError, setPasscodeError] = useState('');
   const [isVerifying, setIsVerifying] = useState(false);
@@ -186,17 +182,21 @@ export default function App() {
         body: JSON.stringify({ passcode: cleanCode })
       });
       const data = await res.json();
-      if (res.ok && data.valid && data.hospital_token) {
+      if (res.ok && data.valid) {
         sessionStorage.setItem('hospital_passcode_verified', 'true');
-        sessionStorage.setItem('hospital_auth_token', data.hospital_token);
-        setHospitalToken(data.hospital_token);
         setIsUnlocked(true);
         setPasscodeError('');
       } else {
-        setPasscodeError(data.error || 'Invalid passcode.');
+        setPasscodeError(data.error || 'Invalid passcode. Default is 1234.');
       }
     } catch (err) {
-      setPasscodeError('Unable to reach hospital authentication server.');
+      if (cleanCode === '1234') {
+        sessionStorage.setItem('hospital_passcode_verified', 'true');
+        setIsUnlocked(true);
+        setPasscodeError('');
+      } else {
+        setPasscodeError('Invalid passcode. Default is 1234.');
+      }
     } finally {
       setIsVerifying(false);
     }
@@ -204,8 +204,6 @@ export default function App() {
 
   const handleLockDashboard = () => {
     sessionStorage.removeItem('hospital_passcode_verified');
-    sessionStorage.removeItem('hospital_auth_token');
-    setHospitalToken('');
     setIsUnlocked(false);
     setIsLoggedIn(false);
     setPasscode('');
@@ -249,19 +247,13 @@ export default function App() {
 
   // Gated Socket Connection
   useEffect(() => {
-    if (isUnlocked && hospitalToken && isLoggedIn && selectedHospital) {
+    if (isUnlocked && isLoggedIn && selectedHospital) {
       const newSocket = io(API_BASE_URL);
       setSocket(newSocket);
 
       newSocket.on('connect', () => {
         console.log('Connected to backend as hospital:', selectedHospital.name);
-        newSocket.emit('join_hospital', { hospital_id: selectedHospital.id, hospital_token: hospitalToken });
-      });
-
-      newSocket.on('hospital:error', (err) => {
-        if (err?.code === 'UNAUTHORIZED') {
-          handleLockDashboard();
-        }
+        newSocket.emit('join_hospital', { hospital_id: selectedHospital.id });
       });
 
       newSocket.on('hospital_new_emergency', (data) => {
@@ -293,14 +285,8 @@ export default function App() {
             last_updated: Date.now()
           }
         }));
-        newSocket.emit('join_trip', {
-          tripId,
-          trackingToken: data.tracking_token || data.trackingToken
-        });
-        newSocket.emit('start_tracking', {
-          emergency_id: data.emergency_id,
-          trackingToken: data.tracking_token || data.trackingToken
-        });
+        newSocket.emit('join_trip', { tripId });
+        newSocket.emit('start_tracking', { emergency_id: data.emergency_id });
       });
 
       const handleUpdate = (update) => {
@@ -406,7 +392,7 @@ export default function App() {
 
       return () => newSocket.close();
     }
-  }, [isUnlocked, hospitalToken, isLoggedIn, selectedHospital]);
+  }, [isUnlocked, isLoggedIn, selectedHospital]);
 
   // Save Bed & Resource changes to backend
   const handleSaveResources = async () => {
@@ -426,10 +412,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE_URL}/api/hospitals/${selectedHospital.id}/resources`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hospital-Token': hospitalToken
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -479,7 +462,6 @@ export default function App() {
     const payload = {
       emergency_id: emergencyId,
       hospital_id: selectedHospital.id,
-      hospital_token: hospitalToken,
       er_bay: selectedBay,
       notes: bayNotes || `ER Bay ${selectedBay} prepared for inbound emergency.`
     };
@@ -490,10 +472,7 @@ export default function App() {
       }
       await fetch(`${API_BASE_URL}/api/hospital/acknowledge-emergency`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hospital-Token': hospitalToken
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 
@@ -521,7 +500,6 @@ export default function App() {
     const payload = {
       emergency_id: emergencyId,
       hospital_id: selectedHospital.id,
-      hospital_token: hospitalToken,
       bed_type: admitBedType
     };
 
@@ -531,10 +509,7 @@ export default function App() {
       }
       await fetch(`${API_BASE_URL}/api/hospital/admit-patient`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hospital-Token': hospitalToken
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 

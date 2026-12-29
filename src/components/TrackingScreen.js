@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import io from 'socket.io-client';
@@ -9,6 +9,7 @@ import EmergencyChatbot from './EmergencyChatbot';
 import {
   fetchRoadRoute,
   normalizeRoutePoints,
+  analyzePositionOnPolyline,
   haversineMeters,
   calculateBearing,
   formatReadableEta,
@@ -218,25 +219,6 @@ function GoogleMapsCitizenTracking({
     }
   }, [ambulanceLoc, heading, isFollowing]);
 
-  React.useEffect(() => {
-    if (!mapRef.current || !directionsRendererRef.current || !window.google || !ambulanceLoc) return;
-    const dest = journeyPhase === 'to_hospital' ? hospitalLoc : patientLoc;
-    if (!dest) return;
-    const directionsService = new window.google.maps.DirectionsService();
-    directionsService.route(
-      {
-        origin: { lat: ambulanceLoc.lat, lng: ambulanceLoc.lng },
-        destination: { lat: dest.lat, lng: dest.lng },
-        travelMode: window.google.maps.TravelMode.DRIVING
-      },
-      (result, status) => {
-        if (status === 'OK' && directionsRendererRef.current) {
-          directionsRendererRef.current.setDirections(result);
-        }
-      }
-    );
-  }, [journeyPhase, hospitalLoc?.lat, hospitalLoc?.lng, patientLoc?.lat, patientLoc?.lng]);
-
   return <div ref={containerRef} style={{ width: '100%', height: '100%', borderRadius: '15px' }} />;
 }
 
@@ -255,135 +237,38 @@ const patientIcon = new L.Icon({
   iconAnchor: [16, 32],
 });
 
-// Smoothly gliding Leaflet Ambulance Marker (avoids React-Leaflet position/icon prop resets mid-interpolation)
-function SmoothAmbulanceMarker({ position, heading = 0, alias, status }) {
-  const markerRef = useRef(null);
-  const animFrameRef = useRef(null);
-  const initialPosRef = useRef(
-    position?.lat !== undefined && position?.lng !== undefined
-      ? [position.lat, position.lng]
-      : null
-  );
-  const currentPosRef = useRef(initialPosRef.current);
-
-  const stableIcon = useMemo(() => L.divIcon({
-    className: 'rotatable-ambulance-marker',
-    html: `
-      <div class="amb-rot-inner" style="
-        width: 40px;
-        height: 40px;
+const createAmbulanceIcon = (heading = 0) => L.divIcon({
+  className: 'rotatable-ambulance-marker',
+  html: `
+    <div style="
+      width: 40px;
+      height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform: rotate(${heading || 0}deg);
+      transition: transform 0.4s ease;
+    ">
+      <div style="
+        background: #2563eb;
+        color: white;
+        border: 2px solid white;
+        border-radius: 50%;
+        width: 36px;
+        height: 36px;
         display: flex;
         align-items: center;
         justify-content: center;
-        transform: rotate(0deg);
-        transition: transform 0.35s ease;
+        box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+        font-size: 19px;
       ">
-        <div style="
-          background: #2563eb;
-          color: white;
-          border: 2px solid white;
-          border-radius: 50%;
-          width: 36px;
-          height: 36px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          box-shadow: 0 4px 10px rgba(0,0,0,0.3);
-          font-size: 19px;
-        ">
-          🚑
-        </div>
+        🚑
       </div>
-    `,
-    iconSize: [40, 40],
-    iconAnchor: [20, 20]
-  }), []);
-
-  useEffect(() => {
-    const marker = markerRef.current;
-    if (!marker) return;
-    const el = marker.getElement();
-    if (el) {
-      const inner = el.querySelector('.amb-rot-inner');
-      if (inner) {
-        inner.style.transform = `rotate(${heading || 0}deg)`;
-      }
-    }
-  }, [heading]);
-
-  const targetLat = position?.lat;
-  const targetLng = position?.lng;
-
-  useEffect(() => {
-    if (typeof targetLat !== 'number' || typeof targetLng !== 'number') return;
-    const marker = markerRef.current;
-    if (!marker) {
-      currentPosRef.current = [targetLat, targetLng];
-      return;
-    }
-
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-    }
-
-    const ll = marker.getLatLng();
-    const startLat = ll ? ll.lat : (currentPosRef.current ? currentPosRef.current[0] : targetLat);
-    const startLng = ll ? ll.lng : (currentPosRef.current ? currentPosRef.current[1] : targetLng);
-
-    // Snap immediately on huge jumps (>10km e.g. initial real GPS sync) or tiny sub-0.5m jitter
-    const moveMeters = haversineMeters(startLat, startLng, targetLat, targetLng);
-    if (moveMeters < 0.5 || moveMeters > 10000) {
-      marker.setLatLng([targetLat, targetLng]);
-      currentPosRef.current = [targetLat, targetLng];
-      return;
-    }
-
-    const durationMs = 1500;
-    const startTime = performance.now();
-
-    const step = (now) => {
-      const elapsed = now - startTime;
-      const progress = Math.min(elapsed / durationMs, 1.0);
-      const ease = progress < 0.5
-        ? 2 * progress * progress
-        : 1 - Math.pow(-2 * progress + 2, 2) / 2;
-
-      const curLat = startLat + (targetLat - startLat) * ease;
-      const curLng = startLng + (targetLng - startLng) * ease;
-      currentPosRef.current = [curLat, curLng];
-      if (markerRef.current) {
-        markerRef.current.setLatLng([curLat, curLng]);
-      }
-
-      if (progress < 1.0) {
-        animFrameRef.current = requestAnimationFrame(step);
-      } else {
-        animFrameRef.current = null;
-      }
-    };
-
-    animFrameRef.current = requestAnimationFrame(step);
-
-    return () => {
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-        animFrameRef.current = null;
-      }
-    };
-  }, [targetLat, targetLng]);
-
-  if (!initialPosRef.current) return null;
-
-  return (
-    <Marker position={initialPosRef.current} icon={stableIcon} ref={markerRef}>
-      <Popup>
-        <strong>Ambulance {alias}</strong><br />
-        GPS: {position?.lat?.toFixed(5)}, {position?.lng?.toFixed(5)}<br />
-        Status: {status}
-      </Popup>
-    </Marker>
-  );
-}
+    </div>
+  `,
+  iconSize: [40, 40],
+  iconAnchor: [20, 20]
+});
 
 const hospitalIcon = new L.Icon({
   iconUrl: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDMyIDMyIj48Y2lyY2xlIGN4PSIxNiIgY3k9IjE2IiByPSIxMiIgZmlsbD0iIzJlY2M3MSIvPjx0ZXh0IHg9IjE2IiB5PSIyMSIgZm9udC1zaXplPSIxNiIgdGV4dC1hbmNob3I9Im1pZGRsZSIgZmlsbD0id2hpdGUiPvCfj6U8L3RleHQ+PC9zdmc+',
@@ -405,22 +290,50 @@ const API_BASE_URL =
     : 'https://aro-backend-tvkq.onrender.com');
 
 function TrackingScreen({ data, onBack }) {
-  const initialAmbulanceLoc = (
-    data.ambulance?.location &&
-    typeof data.ambulance.location.lat === 'number' &&
-    typeof data.ambulance.location.lng === 'number'
-  ) ? data.ambulance.location : null;
+  const initialAmbulanceLoc = data.ambulance?.location || data.patient_location;
 
   const [ambulanceLocation, setAmbulanceLocation] = useState(initialAmbulanceLoc);
   const [patientLocation, setPatientLocation] = useState(data.patient_location);
   const [patientGpsError, setPatientGpsError] = useState(null);
   const [ambulanceStatus, setAmbulanceStatus] = useState('En Route to Patient');
 
+  // Linear Interpolation (lerp) animation refs for silky-smooth vehicle gliding
+  const animFrameRef = useRef(null);
+  const currentMarkerPosRef = useRef([initialAmbulanceLoc.lat, initialAmbulanceLoc.lng]);
   const socketRef = useRef(null);
+
+  const animateMarkerLerp = (targetLat, targetLng, durationMs = 1800) => {
+    if (!ambulanceMarkerRef.current) return;
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+    }
+
+    const startLat = currentMarkerPosRef.current ? currentMarkerPosRef.current[0] : targetLat;
+    const startLng = currentMarkerPosRef.current ? currentMarkerPosRef.current[1] : targetLng;
+    const startTime = performance.now();
+
+    const step = (now) => {
+      const elapsed = now - startTime;
+      const progress = Math.min(elapsed / durationMs, 1.0);
+      const ease = progress < 0.5 ? 2 * progress * progress : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+
+      const curLat = startLat + (targetLat - startLat) * ease;
+      const curLng = startLng + (targetLng - startLng) * ease;
+      currentMarkerPosRef.current = [curLat, curLng];
+
+      if (ambulanceMarkerRef.current) {
+        ambulanceMarkerRef.current.setLatLng([curLat, curLng]);
+      }
+
+      if (progress < 1.0) {
+        animFrameRef.current = requestAnimationFrame(step);
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(step);
+  };
   const [journeyPhase, setJourneyPhase] = useState('to_patient');
   const [liveEta, setLiveEta] = useState(data.eta ?? null);
-  const [etaSource, setEtaSource] = useState(data.eta_source || (data.route_source === 'osrm' ? 'osrm' : 'estimated_fallback'));
-  const [mlEta, setMlEta] = useState(data.ml_eta ?? null);
   const [liveDistance, setLiveDistance] = useState(data.distance_km ?? data.distance ?? null);
   const [totalDistanceKm, setTotalDistanceKm] = useState(data.total_distance_km ?? data.distance_km ?? data.distance ?? null);
   const [showSuggestions, setShowSuggestions] = useState(true);
@@ -442,6 +355,7 @@ function TrackingScreen({ data, onBack }) {
   const [isFollowing, setIsFollowing] = useState(false); // Default false so both Honnavar & Bhatkal + route fit immediately
   const [fitTrigger, setFitTrigger] = useState(0);
   const [packetCount, setPacketCount] = useState(0);
+  const ambulanceMarkerRef = useRef(null);
   const lastUpdateEpochRef = useRef(Date.now());
   const prevAmbPosRef = useRef(initialAmbulanceLoc);
   const currentHeadingRef = useRef(0);
@@ -449,9 +363,6 @@ function TrackingScreen({ data, onBack }) {
   const activeAmbIdRef = useRef(data.ambulance?.id);
   const totalRouteMetersRef = useRef(data.total_distance_meters || (data.distance ? Math.round(data.distance * 1000) : null));
   const totalRouteDurSecRef = useRef(data.eta_seconds || (data.eta ? data.eta * 60 : null));
-  const hasAuthoritativeBackendRouteRef = useRef(
-    normalizeRoutePoints(data.route_geometry).length >= 2 && data.route_source === 'osrm'
-  );
 
   useEffect(() => {
     dataRef.current = data;
@@ -527,8 +438,6 @@ function TrackingScreen({ data, onBack }) {
               role: 'citizen',
               emergencyId: data.emergency_id,
               emergency_id: data.emergency_id,
-              trackingToken: data.tracking_token || data.trackingToken,
-              tracking_token: data.tracking_token || data.trackingToken,
               lat: pLat,
               lng: pLng,
               latitude: pLat,
@@ -550,7 +459,7 @@ function TrackingScreen({ data, onBack }) {
     );
 
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [data.emergency_id, data.trip_id, data.tracking_token]);
+  }, [data.emergency_id, data.trip_id]);
 
   // Signal freshness & stale reading monitor ticking second-by-second (NO blind countdown!)
   useEffect(() => {
@@ -576,39 +485,61 @@ function TrackingScreen({ data, onBack }) {
     ? (assignedHospitalData?.location || data?.hospital?.location)
     : (patientLocation || data?.patient_location);
 
-  // Shared Source-of-Truth Road Route Sync (never diverges from backend/Ambulance Portal route)
+  // Genuine OSRM Driving Route Engine with Deviation Rerouting & Zero Straight-Line Fallbacks
   useEffect(() => {
     if (!ambulanceLocation || !activeTarget || !ambulanceLocation.lat || !activeTarget.lat) return;
-    if (journeyPhase === 'arrived' || journeyPhase === 'admitted') return;
 
     const currentPhaseKey = isHeadingToHospital ? 'to_hospital' : 'to_patient';
     const phaseChanged = lastRoutePhaseRef.current !== currentPhaseKey;
-    if (phaseChanged) {
-      hasAuthoritativeBackendRouteRef.current = false;
-      lastRoutePhaseRef.current = currentPhaseKey;
-      lastRouteFetchTimeRef.current = 0;
-    }
-
     const destMovedM = lastRouteDestRef.current
       ? haversineMeters(lastRouteDestRef.current.lat, lastRouteDestRef.current.lng, activeTarget.lat, activeTarget.lng)
       : 0;
 
-    // Only query fallback OSRM client-side if backend/ambulance route is genuinely missing,
-    // or destination moved >30m without an authoritative backend route update.
+    // Evaluate deviation & live remaining progress along existing road polyline
+    let deviationM = null;
+    if (!phaseChanged && destMovedM < 30 && roadRoute.length >= 2) {
+      const analysis = analyzePositionOnPolyline(ambulanceLocation, roadRoute);
+      if (analysis) {
+        deviationM = analysis.deviationMeters;
+        if (deviationM <= 65) {
+          const remM = Math.max(10, Math.round(analysis.remainingMeters));
+          const remKm = Number((remM / 1000).toFixed(1));
+          setLiveDistance(remKm);
+          const totM = totalRouteMetersRef.current || Math.round(analysis.totalMeters) || remM;
+          const totS = totalRouteDurSecRef.current || Math.round((totM / 1000 / 35) * 3600);
+          const estMins = Math.max(1, Math.round(((remM / Math.max(1, totM)) * totS) / 60));
+          setLiveEta(estMins);
+        }
+      }
+    }
+
     const now = Date.now();
     const timeSinceLastFetch = now - lastRouteFetchTimeRef.current;
+    let distMoved = 999;
+    if (lastRouteFetchLocRef.current) {
+      distMoved = haversineMeters(
+        lastRouteFetchLocRef.current.lat,
+        lastRouteFetchLocRef.current.lng,
+        ambulanceLocation.lat,
+        ambulanceLocation.lng
+      );
+    }
 
-    const needsFallbackRoute =
+    const shouldFetch = (
       roadRoute.length < 2 ||
-      (!hasAuthoritativeBackendRouteRef.current && phaseChanged) ||
-      (!hasAuthoritativeBackendRouteRef.current && destMovedM >= 30.0 && timeSinceLastFetch >= 10000);
+      phaseChanged ||
+      destMovedM >= 30.0 ||
+      (deviationM !== null && deviationM > 65.0 && timeSinceLastFetch >= 10000) ||
+      (timeSinceLastFetch >= 20000 && distMoved >= 30.0)
+    );
 
-    if (!needsFallbackRoute || isFetchingRouteRef.current) return;
+    if (!shouldFetch || isFetchingRouteRef.current) return;
 
     isFetchingRouteRef.current = true;
     lastRouteFetchTimeRef.current = now;
     lastRouteFetchLocRef.current = { lat: ambulanceLocation.lat, lng: ambulanceLocation.lng };
     lastRouteDestRef.current = { lat: activeTarget.lat, lng: activeTarget.lng };
+    lastRoutePhaseRef.current = currentPhaseKey;
 
     let cancelled = false;
     setIsLoadingRoute(true);
@@ -617,21 +548,18 @@ function TrackingScreen({ data, onBack }) {
       .then((res) => {
         if (cancelled) return;
         if (res.ok && res.points.length >= 2) {
-          // Do not overwrite if an authoritative backend route arrived while request was in flight
-          if (!hasAuthoritativeBackendRouteRef.current || roadRoute.length < 2) {
-            const hadRoute = roadRoute.length >= 2;
-            setRoadRoute(res.points);
-            setRouteError(null);
-            totalRouteMetersRef.current = res.distanceMeters;
-            totalRouteDurSecRef.current = res.durationSeconds;
-            setTotalDistanceKm(res.distanceKm);
-            setLiveDistance(res.distanceKm);
-            setLiveEta(res.etaMins);
-            if (!hadRoute || phaseChanged) {
-              setFitTrigger(n => n + 1);
-            }
+          const hadRoute = roadRoute.length >= 2;
+          setRoadRoute(res.points);
+          setRouteError(null);
+          totalRouteMetersRef.current = res.distanceMeters;
+          totalRouteDurSecRef.current = res.durationSeconds;
+          setTotalDistanceKm(res.distanceKm);
+          setLiveDistance(res.distanceKm);
+          setLiveEta(res.etaMins);
+          if (!hadRoute || phaseChanged) {
+            setFitTrigger(n => n + 1);
           }
-        } else if (roadRoute.length < 2) {
+        } else {
           setRouteError(res.error || 'Road routing temporarily unavailable — retrying...');
           setTimeout(() => {
             if (!cancelled) setRouteRetryNonce(n => n + 1);
@@ -652,7 +580,6 @@ function TrackingScreen({ data, onBack }) {
     activeTarget?.lat,
     activeTarget?.lng,
     isHeadingToHospital,
-    journeyPhase,
     roadRoute.length,
     routeRetryNonce
   ]);
@@ -677,46 +604,129 @@ function TrackingScreen({ data, onBack }) {
     secondaryHospitalRoute.length
   ]);
 
-  // Socket.IO real-time tracking subscription + REST snapshot recovery (eliminates race conditions & listener leaks)
+  // Socket.IO real-time tracking subscription (stable dependencies prevent disconnect/reconnect churn)
   useEffect(() => {
     const curData = dataRef.current;
+    const socket = io(API_BASE_URL, {
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000
+    });
+
+    socketRef.current = socket;
     const tripId = curData.trip_id || `trip_${curData.emergency_id}`;
 
-    const applyAuthoritativeState = (snapshot, { countPacket = false } = {}) => {
-      if (!snapshot) return;
-      const snapEmgId = snapshot.emergencyId || snapshot.emergency_id;
-      if (snapEmgId && snapEmgId !== curData.emergency_id) return;
+    const subscribeToTracking = () => {
+      console.log('Subscribing to unified trip room:', tripId);
+      socket.emit('join_trip', { tripId, trip_id: tripId, emergencyId: curData.emergency_id });
+      socket.emit('tracking:subscribe', {
+        tripId,
+        emergencyId: curData.emergency_id,
+        emergency_id: curData.emergency_id,
+        trackingToken: curData.tracking_token,
+        tracking_token: curData.tracking_token
+      });
+    };
 
-      const snapAmbId = snapshot.ambulanceId || snapshot.ambulance_id || snapshot.ambulance?.id;
-      if (snapshot.rerouted || (snapAmbId && activeAmbIdRef.current && snapAmbId !== activeAmbIdRef.current)) {
-        activeAmbIdRef.current = snapAmbId;
-        setActiveAmbulance(prev => ({
-          ...prev,
-          id: snapAmbId,
-          name: snapshot.ambulanceName || snapshot.ambulance_name || snapshot.ambulance?.name || `Unit ${String(snapAmbId).substring(0, 8)}`
-        }));
-        if (snapshot.rerouted) {
-          setReroutedNotice(`Emergency reassigned to ${snapshot.ambulanceName || snapshot.ambulance_name || 'next available ambulance'}.`);
-          setTimeout(() => setReroutedNotice(null), 8000);
+    socket.on('connect', () => {
+      console.log('Citizen tracking connected to server');
+      subscribeToTracking();
+    });
+
+    socket.on('reconnect', () => {
+      console.log('Citizen tracking reconnected to server');
+      setTrackingState('live');
+      subscribeToTracking();
+    });
+
+    socket.on('disconnect', () => {
+      console.warn('Citizen tracking disconnected from server');
+      setTrackingState('reconnecting');
+    });
+
+    // Initial snapshot handler
+    socket.on('tracking:initial_state', (snapshot) => {
+      if (snapshot.emergencyId && snapshot.emergencyId !== curData.emergency_id && snapshot.emergency_id !== curData.emergency_id) return;
+      if (snapshot.location && typeof snapshot.location.lat === 'number' && typeof snapshot.location.lng === 'number') {
+        setAmbulanceLocation(snapshot.location);
+        currentMarkerPosRef.current = [snapshot.location.lat, snapshot.location.lng];
+        if (ambulanceMarkerRef.current) {
+          ambulanceMarkerRef.current.setLatLng([snapshot.location.lat, snapshot.location.lng]);
         }
       }
+      if (Array.isArray(snapshot.route_geometry) && snapshot.route_geometry.length >= 2) {
+        const pts = normalizeRoutePoints(snapshot.route_geometry);
+        if (pts.length >= 2) {
+          setRoadRoute(pts);
+          setRouteError(null);
+          setFitTrigger(n => n + 1);
+        }
+      }
+      if (Array.isArray(snapshot.hospital_route_geometry) && snapshot.hospital_route_geometry.length >= 2) {
+        const hPts = normalizeRoutePoints(snapshot.hospital_route_geometry);
+        if (hPts.length >= 2) setSecondaryHospitalRoute(hPts);
+      }
+      if (snapshot.total_distance_km !== undefined && snapshot.total_distance_km !== null) {
+        setTotalDistanceKm(snapshot.total_distance_km);
+      }
+      if (snapshot.total_distance_meters) {
+        totalRouteMetersRef.current = snapshot.total_distance_meters;
+      }
+      if (snapshot.eta_seconds) {
+        totalRouteDurSecRef.current = totalRouteDurSecRef.current || snapshot.eta_seconds;
+      }
+      if (snapshot.status) setAmbulanceStatus(snapshot.status);
+      if (snapshot.phase) setJourneyPhase(snapshot.phase);
+      if (snapshot.eta !== undefined) {
+        setLiveEta(snapshot.eta);
+      }
+      if (snapshot.distanceKm !== undefined) setLiveDistance(snapshot.distanceKm);
+      else if (snapshot.distance_km !== undefined) setLiveDistance(snapshot.distance_km);
 
-      const rawLoc = snapshot.ambulance_location !== undefined
-        ? snapshot.ambulance_location
-        : (snapshot.ambulanceLocation !== undefined
-          ? snapshot.ambulanceLocation
-          : (snapshot.location !== undefined ? snapshot.location : snapshot.ambulance?.location));
-      const lat = snapshot.lat !== undefined
-        ? snapshot.lat
-        : (snapshot.latitude !== undefined ? snapshot.latitude : rawLoc?.lat);
-      const lng = snapshot.lng !== undefined
-        ? snapshot.lng
-        : (snapshot.longitude !== undefined ? snapshot.longitude : rawLoc?.lng);
+      setTelemetry({
+        accuracy: snapshot.accuracy || null,
+        speed: snapshot.speed || null,
+        heading: snapshot.heading || null,
+        timestamp: snapshot.timestamp || null
+      });
+      if (snapshot.timestamp) setLastUpdateIso(snapshot.timestamp);
 
+      if (snapshot.trackingStatus) {
+        setTrackingState(snapshot.trackingStatus);
+      }
+      lastUpdateEpochRef.current = Date.now();
+      setSecondsSinceLastUpdate(0);
+    });
+
+    // Live position handler
+    const handleLocationUpdate = (update) => {
+      if (!update) return;
+      const updateEmergencyId = update.emergencyId || update.emergency_id;
+      if (updateEmergencyId && updateEmergencyId !== curData.emergency_id) return;
+
+      const updateAmbId = update.ambulanceId || update.ambulance_id;
+      if (update.rerouted || (updateAmbId && activeAmbIdRef.current && updateAmbId !== activeAmbIdRef.current)) {
+        activeAmbIdRef.current = updateAmbId;
+        setActiveAmbulance(prev => ({
+          ...prev,
+          id: updateAmbId,
+          name: update.ambulanceName || update.ambulance_name || `Unit ${String(updateAmbId).substring(0, 8)}`
+        }));
+        setReroutedNotice(`Emergency reassigned to ${update.ambulanceName || update.ambulance_name || 'next available ambulance'}.`);
+        setRoadRoute([]);
+        lastRouteFetchTimeRef.current = 0;
+        setTimeout(() => setReroutedNotice(null), 8000);
+      }
+
+      const lat = update.lat !== undefined ? update.lat : (update.latitude !== undefined ? update.latitude : (update.location?.lat));
+      const lng = update.lng !== undefined ? update.lng : (update.longitude !== undefined ? update.longitude : (update.location?.lng));
       if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
-        setAmbulanceLocation({ lat, lng });
+        const newCoords = { lat, lng };
+        setAmbulanceLocation(newCoords);
+        animateMarkerLerp(lat, lng, 1800);
 
-        let newHeading = snapshot.heading;
+        let newHeading = update.heading;
         if ((newHeading === null || newHeading === undefined || newHeading === 0) && prevAmbPosRef.current) {
           const dLat = Math.abs(lat - prevAmbPosRef.current.lat);
           const dLng = Math.abs(lng - prevAmbPosRef.current.lng);
@@ -730,213 +740,112 @@ function TrackingScreen({ data, onBack }) {
           currentHeadingRef.current = Math.round(newHeading);
         }
         prevAmbPosRef.current = { lat, lng };
-      } else if (snapshot.role === 'snapshot' && rawLoc === null) {
-        setAmbulanceLocation(null);
       }
 
-      if (snapshot.patient_location && typeof snapshot.patient_location.lat === 'number' && typeof snapshot.patient_location.lng === 'number') {
-        setPatientLocation(snapshot.patient_location);
+      setPacketCount(c => c + 1);
+
+      if (update.status) setAmbulanceStatus(update.status);
+      if (update.phase) setJourneyPhase(update.phase);
+      if (update.eta !== undefined) {
+        setLiveEta(update.eta);
+      } else if (update.eta_seconds !== undefined) {
+        setLiveEta(Math.max(1, Math.round(update.eta_seconds / 60)));
+      }
+      if (update.total_distance_km !== undefined && update.total_distance_km !== null) {
+        setTotalDistanceKm(update.total_distance_km);
+      }
+      if (update.total_distance_meters) {
+        totalRouteMetersRef.current = update.total_distance_meters;
+      }
+      if (update.distanceKm !== undefined) setLiveDistance(update.distanceKm);
+      else if (update.distance_km !== undefined) setLiveDistance(update.distance_km);
+      else if (update.distance_meters !== undefined) setLiveDistance(Number((update.distance_meters / 1000).toFixed(1)));
+      else if (update.distanceMeters !== undefined) setLiveDistance(Number((update.distanceMeters / 1000).toFixed(1)));
+
+      if (update.ambulance_location && typeof update.ambulance_location.lat === 'number' && typeof update.ambulance_location.lng === 'number') {
+        setAmbulanceLocation({ lat: update.ambulance_location.lat, lng: update.ambulance_location.lng });
+      }
+      if (update.patient_location && typeof update.patient_location.lat === 'number' && typeof update.patient_location.lng === 'number') {
+        setPatientLocation({ lat: update.patient_location.lat, lng: update.patient_location.lng });
       }
 
-      if (Array.isArray(snapshot.route_geometry) && snapshot.route_geometry.length >= 2) {
-        const pts = normalizeRoutePoints(snapshot.route_geometry);
-        if (pts.length >= 2) {
-          hasAuthoritativeBackendRouteRef.current = (snapshot.route_source || 'osrm') !== 'unavailable';
-          setRoadRoute(pts);
+      if (Array.isArray(update.route_geometry) && update.route_geometry.length >= 2) {
+        const formattedPts = normalizeRoutePoints(update.route_geometry);
+        if (formattedPts.length >= 2) {
+          setRoadRoute(formattedPts);
           setRouteError(null);
           lastRouteFetchTimeRef.current = Date.now();
-          if (snapshot.route_recalculated || snapshot.role === 'snapshot') {
-            setFitTrigger(n => n + 1);
+          if (typeof lat === 'number' && typeof lng === 'number') {
+            lastRouteFetchLocRef.current = { lat, lng };
           }
         }
       }
 
-      if (Array.isArray(snapshot.hospital_route_geometry) && snapshot.hospital_route_geometry.length >= 2) {
-        const hPts = normalizeRoutePoints(snapshot.hospital_route_geometry);
-        if (hPts.length >= 2) setSecondaryHospitalRoute(hPts);
-      }
-
-      if (snapshot.status) setAmbulanceStatus(snapshot.status);
-      if (snapshot.phase) {
-        setJourneyPhase(snapshot.phase);
-        if (snapshot.phase === 'arrived' || snapshot.phase === 'admitted') {
-          setTrackingState('stopped');
-        }
-        if (snapshot.phase === 'admitted') {
-          setIsAdmitted(true);
-        }
-      }
-
-      if (snapshot.er_acknowledged) {
-        setErPreparedInfo({
-          prepared: true,
-          bay: snapshot.er_bay || 'Bay 1',
-          notes: snapshot.er_notes || 'Intake team prepared.'
-        });
-      }
-
-      if (snapshot.total_distance_km !== undefined && snapshot.total_distance_km !== null) {
-        setTotalDistanceKm(snapshot.total_distance_km);
-      }
-      if (snapshot.total_distance_meters) {
-        totalRouteMetersRef.current = snapshot.total_distance_meters;
-      }
-      if (snapshot.eta_seconds !== undefined && snapshot.eta_seconds !== null && !totalRouteDurSecRef.current) {
-        totalRouteDurSecRef.current = snapshot.eta_seconds;
-      }
-
-      if (snapshot.eta !== undefined && snapshot.eta !== null) {
-        setLiveEta(snapshot.eta);
-      } else if (snapshot.eta_seconds !== undefined && snapshot.eta_seconds !== null) {
-        setLiveEta(snapshot.eta_seconds === 0 ? 0 : Math.max(1, Math.round(snapshot.eta_seconds / 60)));
-      }
-      if (snapshot.eta_source) setEtaSource(snapshot.eta_source);
-      else if (snapshot.route_source === 'osrm') setEtaSource('osrm');
-      if (snapshot.ml_eta !== undefined && snapshot.ml_eta !== null) setMlEta(snapshot.ml_eta);
-
-      if (snapshot.distanceKm !== undefined && snapshot.distanceKm !== null) setLiveDistance(snapshot.distanceKm);
-      else if (snapshot.distance_km !== undefined && snapshot.distance_km !== null) setLiveDistance(snapshot.distance_km);
-      else if (snapshot.distance_meters !== undefined && snapshot.distance_meters !== null) setLiveDistance(Number((snapshot.distance_meters / 1000).toFixed(1)));
-      else if (snapshot.distanceMeters !== undefined && snapshot.distanceMeters !== null) setLiveDistance(Number((snapshot.distanceMeters / 1000).toFixed(1)));
-
-      const ts = snapshot.timestamp || new Date().toISOString();
-      setTelemetry(prev => ({
-        accuracy: snapshot.accuracy !== undefined ? snapshot.accuracy : prev.accuracy,
-        speed: snapshot.speed !== undefined ? snapshot.speed : prev.speed,
+      const updateTs = update.timestamp || new Date().toISOString();
+      setTelemetry({
+        accuracy: update.accuracy !== undefined ? update.accuracy : null,
+        speed: update.speed !== undefined ? update.speed : null,
         heading: currentHeadingRef.current,
-        timestamp: ts
-      }));
-      setLastUpdateIso(ts);
+        timestamp: updateTs
+      });
+      setLastUpdateIso(updateTs);
+
       lastUpdateEpochRef.current = Date.now();
       setSecondsSinceLastUpdate(0);
-
-      if (countPacket) {
-        setPacketCount(c => c + 1);
-        setTrackingState(prev => (snapshot.phase === 'arrived' || snapshot.phase === 'admitted') ? 'stopped' : 'live');
-      } else if (snapshot.trackingStatus || snapshot.tracking_status) {
-        setTrackingState(snapshot.trackingStatus || snapshot.tracking_status);
-      }
-    };
-
-    const hydrateEmergencyFromBackend = () => {
-      if (!curData.emergency_id) return;
-      const headers = curData.tracking_token
-        ? { 'X-Tracking-Token': curData.tracking_token }
-        : {};
-      fetch(`${API_BASE_URL}/api/emergency/${curData.emergency_id}`, { headers })
-        .then(res => (res.ok ? res.json() : null))
-        .then(snap => {
-          if (snap) applyAuthoritativeState({ ...snap, role: 'snapshot' }, { countPacket: false });
-        })
-        .catch(() => {});
-    };
-
-    const socket = io(API_BASE_URL, {
-      reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000
-    });
-
-    socketRef.current = socket;
-
-    const subscribeToTracking = () => {
-      socket.emit('join_trip', {
-        tripId,
-        trip_id: tripId,
-        emergencyId: curData.emergency_id,
-        trackingToken: curData.tracking_token,
-        tracking_token: curData.tracking_token
-      });
-      socket.emit('tracking:subscribe', {
-        tripId,
-        emergencyId: curData.emergency_id,
-        emergency_id: curData.emergency_id,
-        trackingToken: curData.tracking_token,
-        tracking_token: curData.tracking_token
-      });
-    };
-
-    const onConnect = () => {
-      subscribeToTracking();
-      hydrateEmergencyFromBackend();
-    };
-
-    const onReconnect = () => {
       setTrackingState('live');
-      subscribeToTracking();
-      hydrateEmergencyFromBackend();
-    };
-
-    const onDisconnect = () => {
-      setTrackingState('reconnecting');
-    };
-
-    const onInitialState = (snapshot) => {
-      applyAuthoritativeState({ ...snapshot, role: 'snapshot' }, { countPacket: false });
-    };
-
-    const handleLocationUpdate = (update) => {
-      applyAuthoritativeState(update, { countPacket: true });
     };
 
     const handleLocationBroadcast = (update) => {
       if (!update) return;
-      const upEmgId = update.emergencyId || update.emergency_id;
-      if (upEmgId && upEmgId !== curData.emergency_id) return;
-
       if (update.role === 'citizen') {
         const patLat = update.lat !== undefined ? update.lat : update.latitude;
         const patLng = update.lng !== undefined ? update.lng : update.longitude;
         if (typeof patLat === 'number' && typeof patLng === 'number') {
           setPatientLocation({ lat: patLat, lng: patLng });
         }
-        if (update.eta !== undefined && update.eta !== null) {
+        if (update.eta !== undefined) {
           setLiveEta(update.eta);
-        } else if (update.eta_seconds !== undefined && update.eta_seconds !== null) {
-          setLiveEta(update.eta_seconds === 0 ? 0 : Math.max(1, Math.round(update.eta_seconds / 60)));
+        } else if (update.eta_seconds !== undefined) {
+          setLiveEta(Math.max(1, Math.round(update.eta_seconds / 60)));
         }
         if (update.distanceKm !== undefined) setLiveDistance(update.distanceKm);
         else if (update.distance_km !== undefined) setLiveDistance(update.distance_km);
         else if (update.distance_meters !== undefined) setLiveDistance(Number((update.distance_meters / 1000).toFixed(1)));
         if (Array.isArray(update.route_geometry) && update.route_geometry.length >= 2) {
           const pts = normalizeRoutePoints(update.route_geometry);
-          if (pts.length >= 2) {
-            hasAuthoritativeBackendRouteRef.current = (update.route_source || 'osrm') !== 'unavailable';
-            setRoadRoute(pts);
-          }
+          if (pts.length >= 2) setRoadRoute(pts);
         }
-      } else if (update.role === 'snapshot') {
-        applyAuthoritativeState(update, { countPacket: false });
       } else {
-        applyAuthoritativeState(update, { countPacket: true });
+        handleLocationUpdate(update);
       }
     };
 
-    const onTrackingStarted = () => {
+    socket.on('ambulance:location:updated', handleLocationUpdate);
+    socket.on('ambulance_update', handleLocationUpdate);
+    socket.on('location_broadcast', handleLocationBroadcast);
+
+    socket.on('tracking:started', () => {
       setTrackingState('live');
       lastUpdateEpochRef.current = Date.now();
       setSecondsSinceLastUpdate(0);
-    };
+    });
 
-    const onTrackingStopped = (payload) => {
-      if (payload?.emergencyId && payload.emergencyId !== curData.emergency_id && payload.emergency_id !== curData.emergency_id) return;
+    socket.on('tracking:stopped', (payload) => {
       setTrackingState('stopped');
       if (payload?.reason === 'ambulance_declined') {
         setReroutedNotice('Assigned ambulance declined. Rerouting to next nearest unit...');
       }
-    };
+    });
 
-    const onAmbulanceArrived = (payload) => {
-      if (payload?.emergencyId && payload.emergencyId !== curData.emergency_id && payload.emergency_id !== curData.emergency_id) return;
+    socket.on('ambulance_arrived', () => {
       setAmbulanceStatus('Arrived at Hospital');
       setJourneyPhase('arrived');
       setTrackingState('stopped');
       setLiveEta(0);
       setLiveDistance(0.0);
-    };
+    });
 
-    const onErAcknowledged = (payload) => {
+    socket.on('er_acknowledged', (payload) => {
       if (!payload.emergency_id || payload.emergency_id === curData.emergency_id) {
         setErPreparedInfo({
           prepared: true,
@@ -944,9 +853,9 @@ function TrackingScreen({ data, onBack }) {
           notes: payload.notes || 'Intake team prepared.'
         });
       }
-    };
+    });
 
-    const onPatientAdmitted = (payload) => {
+    socket.on('patient_admitted', (payload) => {
       if (!payload.emergency_id || payload.emergency_id === curData.emergency_id) {
         setIsAdmitted(true);
         setAmbulanceStatus('Admitted to Hospital');
@@ -958,45 +867,29 @@ function TrackingScreen({ data, onBack }) {
       if (payload.hospital && (payload.hospital.id === curData.hospital?.id || payload.hospital_id === curData.hospital?.id)) {
         setAssignedHospitalData(prev => ({ ...prev, ...payload.hospital }));
       }
-    };
+    });
 
-    const onHospitalResourcesUpdated = (payload) => {
+    socket.on('hospital_resources_updated', (payload) => {
       if (payload.hospital && (payload.hospital_id === curData.hospital?.id || payload.hospital.id === curData.hospital?.id)) {
         setAssignedHospitalData(prev => ({ ...prev, ...payload.hospital }));
       }
-    };
-
-    socket.on('connect', onConnect);
-    socket.on('reconnect', onReconnect);
-    socket.on('disconnect', onDisconnect);
-    socket.on('tracking:initial_state', onInitialState);
-    socket.on('ambulance:location:updated', handleLocationUpdate);
-    socket.on('ambulance_update', handleLocationUpdate);
-    socket.on('location_broadcast', handleLocationBroadcast);
-    socket.on('tracking:started', onTrackingStarted);
-    socket.on('tracking:stopped', onTrackingStopped);
-    socket.on('ambulance_arrived', onAmbulanceArrived);
-    socket.on('er_acknowledged', onErAcknowledged);
-    socket.on('patient_admitted', onPatientAdmitted);
-    socket.on('hospital_resources_updated', onHospitalResourcesUpdated);
-
-    // Also hydrate right on mount in case initial POST response raced with an instant driver move
-    hydrateEmergencyFromBackend();
+    });
 
     return () => {
-      socket.off('connect', onConnect);
-      socket.off('reconnect', onReconnect);
-      socket.off('disconnect', onDisconnect);
-      socket.off('tracking:initial_state', onInitialState);
-      socket.off('ambulance:location:updated', handleLocationUpdate);
-      socket.off('ambulance_update', handleLocationUpdate);
-      socket.off('location_broadcast', handleLocationBroadcast);
-      socket.off('tracking:started', onTrackingStarted);
-      socket.off('tracking:stopped', onTrackingStopped);
-      socket.off('ambulance_arrived', onAmbulanceArrived);
-      socket.off('er_acknowledged', onErAcknowledged);
-      socket.off('patient_admitted', onPatientAdmitted);
-      socket.off('hospital_resources_updated', onHospitalResourcesUpdated);
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      socket.off('connect');
+      socket.off('reconnect');
+      socket.off('disconnect');
+      socket.off('tracking:initial_state');
+      socket.off('ambulance:location:updated');
+      socket.off('ambulance_update');
+      socket.off('location_broadcast');
+      socket.off('tracking:started');
+      socket.off('tracking:stopped');
+      socket.off('ambulance_arrived');
+      socket.off('er_acknowledged');
+      socket.off('patient_admitted');
+      socket.off('hospital_resources_updated');
       socket.disconnect();
     };
   }, [data?.emergency_id, data?.trip_id]);
@@ -1043,19 +936,8 @@ function TrackingScreen({ data, onBack }) {
             <div className="info-value">{data.hospital.name}</div>
           </div>
           <div className="info-card highlight">
-            <div className="info-label">
-              {journeyPhase === 'to_hospital' ? 'ETA to Hospital' : 'ETA to Patient'}
-              {' • '}
-              <span style={{ fontSize: '0.75rem', opacity: 0.85 }}>
-                {etaSource === 'estimated_fallback' ? 'Est. Fallback' : 'OSRM Road'}
-              </span>
-            </div>
+            <div className="info-label">{journeyPhase === 'to_hospital' ? 'ETA to Hospital' : 'ETA to Patient'}</div>
             <div className="info-value eta">{formatCountdown()}</div>
-            {mlEta !== null && mlEta !== undefined && journeyPhase !== 'arrived' && journeyPhase !== 'admitted' && (
-              <div style={{ fontSize: '0.76rem', color: '#475569', marginTop: '4px' }}>
-                ML Model Est: ~{mlEta} min
-              </div>
-            )}
           </div>
         </div>
 
@@ -1233,7 +1115,7 @@ function TrackingScreen({ data, onBack }) {
                 attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
               />
               <CameraFollower 
-                center={ambulanceLocation?.lat ? [ambulanceLocation.lat, ambulanceLocation.lng] : (patientLocation?.lat ? [patientLocation.lat, patientLocation.lng] : center)} 
+                center={[ambulanceLocation.lat, ambulanceLocation.lng]} 
                 enabled={isFollowing} 
                 onUserDrag={() => setIsFollowing(false)} 
               />
@@ -1256,12 +1138,13 @@ function TrackingScreen({ data, onBack }) {
               )}
               
               {ambulanceLocation?.lat && ambulanceLocation?.lng && (
-                <SmoothAmbulanceMarker
-                  position={ambulanceLocation}
-                  heading={telemetry.heading || 0}
-                  alias={formatAmbulanceAlias(activeAmbulance.id || data.ambulance.id)}
-                  status={ambulanceStatus}
-                />
+                <Marker position={[ambulanceLocation.lat, ambulanceLocation.lng]} icon={createAmbulanceIcon(telemetry.heading)} ref={ambulanceMarkerRef}>
+                  <Popup>
+                    <strong>Ambulance {formatAmbulanceAlias(activeAmbulance.id || data.ambulance.id)}</strong><br />
+                    GPS: {ambulanceLocation.lat.toFixed(5)}, {ambulanceLocation.lng.toFixed(5)}<br />
+                    Status: {ambulanceStatus}
+                  </Popup>
+                </Marker>
               )}
               
               {data?.hospital?.location?.lat && data?.hospital?.location?.lng && (

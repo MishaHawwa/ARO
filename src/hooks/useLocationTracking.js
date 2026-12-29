@@ -38,8 +38,6 @@ export function useLocationTracking({
   trackingToken,
   status = 'idle',
   enabled = false,
-  apiBaseUrl = '',
-  routeGeometryRef = null,
   transmissionInterval = 2000, // Emit every 2s or on >=1m movement
   minDistanceMeters = 1.0,     // Ultra-responsive: 1 meter threshold
   onLocationUpdate = null,
@@ -64,8 +62,6 @@ export function useLocationTracking({
   const emergencyIdRef = useRef(emergencyId);
   const trackingTokenRef = useRef(trackingToken);
   const statusRef = useRef(status);
-  const apiBaseUrlRef = useRef(apiBaseUrl);
-  const routeGeometryRefProp = useRef(routeGeometryRef);
   const onLocationUpdateRef = useRef(onLocationUpdate);
   const onErrorRef = useRef(onError);
 
@@ -76,8 +72,6 @@ export function useLocationTracking({
     emergencyIdRef.current = emergencyId;
     trackingTokenRef.current = trackingToken;
     statusRef.current = status;
-    apiBaseUrlRef.current = apiBaseUrl;
-    routeGeometryRefProp.current = routeGeometryRef;
     onLocationUpdateRef.current = onLocationUpdate;
     onErrorRef.current = onError;
   });
@@ -197,7 +191,7 @@ export function useLocationTracking({
     const tToken = trackingTokenRef.current;
     if (s && s.connected && eId) {
       const tripId = `trip_${eId.replace('trip_', '')}`;
-      s.emit('join_trip', { tripId, trackingToken: tToken, tracking_token: tToken });
+      s.emit('join_trip', { tripId });
       s.emit('tracking:start', {
         tripId,
         trip_id: tripId,
@@ -323,39 +317,45 @@ export function useLocationTracking({
           status: curStatus
         };
 
-        const curRouteGeom = routeGeometryRefProp.current?.current;
-        if (curRouteGeom && Array.isArray(curRouteGeom) && curRouteGeom.length >= 2) {
-          payload.route_geometry = curRouteGeom;
-          payload.route_source = 'osrm';
+        if (curSocket && curSocket.connected) {
+          curSocket.emit('update_location', payload);
+          curSocket.emit('ambulance:location:update', payload);
         }
 
-        if (curSocket && curSocket.connected) {
-          // Single authoritative socket emission (avoids duplicate same-tick RATE_LIMITED drops)
-          curSocket.emit('update_location', payload);
-        } else if (curAmbId) {
-          const API_BASE_URL = apiBaseUrlRef.current || (typeof window !== 'undefined' && (
-            window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://aro-backend-tvkq.onrender.com'
-          ));
-          if (API_BASE_URL) {
-            const headers = { 'Content-Type': 'application/json' };
-            if (curToken) headers['X-Tracking-Token'] = curToken;
-            fetch(`${API_BASE_URL}/api/ambulances/${curAmbId}/location`, {
-              method: 'PATCH',
-              headers,
+        // Direct REST call to immediately overwrite seeded backend coordinates with live GPS
+        const API_BASE_URL = typeof window !== 'undefined' && (
+          window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://aro-backend-tvkq.onrender.com'
+        );
+        if (curAmbId && API_BASE_URL) {
+          fetch(`${API_BASE_URL}/api/ambulances/${curAmbId}/location`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ambulance_id: curAmbId,
+              emergency_id: curEmgId,
+              lat: latitude,
+              lng: longitude,
+              speed: parsedSpeedKmh,
+              heading: effectiveHeading,
+              accuracy: parsedAccuracy,
+              status: curStatus
+            })
+          }).catch(() => {
+            fetch(`${API_BASE_URL}/api/ambulance/${curAmbId}/location`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 ambulance_id: curAmbId,
                 emergency_id: curEmgId,
-                tracking_token: curToken,
                 lat: latitude,
                 lng: longitude,
                 speed: parsedSpeedKmh,
                 heading: effectiveHeading,
                 accuracy: parsedAccuracy,
-                status: curStatus,
-                timestamp: isoTs
+                status: curStatus
               })
             }).catch(() => {});
-          }
+          });
         }
       }
     };
@@ -429,7 +429,7 @@ export function useLocationTracking({
   useEffect(() => {
     if (emergencyId && socket && socket.connected && isTrackingRef.current) {
       const tripId = `trip_${emergencyId.replace('trip_', '')}`;
-      socket.emit('join_trip', { tripId, trackingToken });
+      socket.emit('join_trip', { tripId });
       socket.emit('tracking:start', {
         tripId,
         trip_id: tripId,

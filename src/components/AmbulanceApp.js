@@ -160,7 +160,7 @@ export default function AmbulanceApp() {
     assignmentRef.current = assignment;
   });
 
-  // Direct device GPS acquisition for manual retry or login refresh
+  // Direct device GPS acquisition (strictly real device coordinates, high accuracy, zero cache)
   const requestDeviceGps = useCallback(() => {
     if (!navigator.geolocation) {
       setGpsPermissionError('Geolocation is not supported by your browser or device.');
@@ -179,8 +179,6 @@ export default function AmbulanceApp() {
         setGpsPermissionError(null);
         const curSocket = socketRef.current;
         const curAssign = assignmentRef.current;
-        const curToken = curAssign?.tracking_token || curAssign?.trackingToken;
-        const speedKmh = pos.coords.speed ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0;
         if (curSocket && curSocket.connected) {
           curSocket.emit('update_location', {
             role: 'driver',
@@ -189,39 +187,32 @@ export default function AmbulanceApp() {
             emergency_id: curAssign?.emergency_id,
             emergencyId: curAssign?.emergency_id,
             tripId: curAssign?.trip_id || (curAssign?.emergency_id ? `trip_${curAssign.emergency_id}` : undefined),
-            trackingToken: curToken,
-            tracking_token: curToken,
             lat: coords.lat,
             lng: coords.lng,
             latitude: coords.lat,
             longitude: coords.lng,
-            speed: speedKmh,
+            speed: pos.coords.speed ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0,
             speed_unit: 'kmh',
             heading: pos.coords.heading || 0,
             accuracy: pos.coords.accuracy,
-            route_geometry: latestRouteRef.current,
             timestamp: ts
           });
-        } else {
-          const headers = { 'Content-Type': 'application/json' };
-          if (curToken) headers['X-Tracking-Token'] = curToken;
-          fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/location`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              ambulance_id: ambulanceId,
-              emergency_id: curAssign?.emergency_id,
-              tracking_token: curToken,
-              lat: coords.lat,
-              lng: coords.lng,
-              speed: speedKmh,
-              speed_unit: 'kmh',
-              heading: pos.coords.heading || 0,
-              accuracy: pos.coords.accuracy,
-              timestamp: ts
-            })
-          }).catch(err => console.warn('Could not post initial ambulance location:', err));
         }
+        fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/location`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ambulance_id: ambulanceId,
+            emergency_id: curAssign?.emergency_id,
+            lat: coords.lat,
+            lng: coords.lng,
+            speed: pos.coords.speed ? Math.round(pos.coords.speed * 3.6 * 10) / 10 : 0,
+            speed_unit: 'kmh',
+            heading: pos.coords.heading || 0,
+            accuracy: pos.coords.accuracy,
+            timestamp: ts
+          })
+        }).catch(err => console.warn('Could not post initial ambulance location:', err));
       },
       (err) => {
         let msg = 'Unable to obtain GPS signal.';
@@ -233,6 +224,27 @@ export default function AmbulanceApp() {
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   }, [ambulanceId]);
+
+  // Request real hardware GPS immediately on mount and start high-accuracy continuous watch
+  useEffect(() => {
+    requestDeviceGps();
+    if (!navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setMyLocation(coords);
+        setLastGpsTime(new Date().toISOString());
+        setGpsPermissionError(null);
+      },
+      (err) => {
+        if (err.code === 1) {
+          setGpsPermissionError('Location permission denied. GPS tracking unavailable.');
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [requestDeviceGps]);
 
   // WebSocket Connection (stable without tearing down on GPS updates)
   useEffect(() => {
@@ -248,18 +260,15 @@ export default function AmbulanceApp() {
 
       const syncSocketRooms = () => {
         const loc = myLocationRef.current;
-        const curEmgId = assignmentRef.current?.emergency_id || assignmentRef.current?.emergencyId;
-        const curTok = assignmentRef.current?.tracking_token || assignmentRef.current?.trackingToken;
         newSocket.emit('join_ambulance', {
           ambulance_id: ambulanceId,
           ambulanceId,
-          trackingToken: curTok,
-          tracking_token: curTok,
           lat: loc?.lat,
           lng: loc?.lng
         });
+        const curEmgId = assignmentRef.current?.emergency_id || assignmentRef.current?.emergencyId;
         if (curEmgId) {
-          newSocket.emit('join_trip', { tripId: `trip_${curEmgId}`, trackingToken: curTok, tracking_token: curTok });
+          newSocket.emit('join_trip', { tripId: `trip_${curEmgId}` });
         }
       };
 
@@ -300,8 +309,7 @@ export default function AmbulanceApp() {
         }
 
         const tripId = data.trip_id || `trip_${data.emergency_id}`;
-        const tok = data.tracking_token || data.trackingToken;
-        newSocket.emit('join_trip', { tripId, trackingToken: tok, tracking_token: tok });
+        newSocket.emit('join_trip', { tripId });
 
         const dKm = data.distance ?? data.distance_km ?? null;
         const totKm = data.total_distance_km ?? dKm;
@@ -338,14 +346,11 @@ export default function AmbulanceApp() {
           }
         }
         if (Array.isArray(update.route_geometry) && update.route_geometry.length >= 2) {
-          const hasLocalRoute = latestRouteRef.current && latestRouteRef.current.length >= 2;
-          if (!hasLocalRoute || update.route_recalculated) {
-            const pts = normalizeRoutePoints(update.route_geometry);
-            if (pts.length >= 2) {
-              setRoadRoute(pts);
-              latestRouteRef.current = pts;
-              setRouteError(null);
-            }
+          const pts = normalizeRoutePoints(update.route_geometry);
+          if (pts.length >= 2) {
+            setRoadRoute(pts);
+            latestRouteRef.current = pts;
+            setRouteError(null);
           }
         }
         if (
@@ -380,7 +385,7 @@ export default function AmbulanceApp() {
     }
   }, [isLoggedIn, ambulanceId, requestDeviceGps]);
 
-  // Genuine Real-Time Browser GPS Tracking via Single Authoritative Reusable Hook
+  // Genuine Real-Time Browser GPS Tracking via Reusable Hook
   const {
     isTracking,
     trackingStatus,
@@ -394,15 +399,12 @@ export default function AmbulanceApp() {
     emergencyId: assignment?.emergency_id || assignment?.emergencyId,
     trackingToken: assignment?.tracking_token || assignment?.trackingToken,
     status,
-    enabled: true,
-    apiBaseUrl: API_BASE_URL,
-    routeGeometryRef: latestRouteRef,
+    enabled: isLoggedIn,
     transmissionInterval: 2000,
     minDistanceMeters: 1.0,
     onLocationUpdate: ({ location, timestamp }) => {
       setMyLocation(location);
       if (timestamp) setLastGpsTime(timestamp);
-      setGpsPermissionError(null);
     }
   });
 
@@ -490,7 +492,6 @@ export default function AmbulanceApp() {
 
           if (socketRef.current && socketRef.current.connected && assignmentRef.current) {
             const emgId = assignmentRef.current.emergency_id;
-            const tok = assignmentRef.current.tracking_token || assignmentRef.current.trackingToken;
             socketRef.current.emit('update_location', {
               role: 'driver',
               ambulanceId,
@@ -498,22 +499,16 @@ export default function AmbulanceApp() {
               emergencyId: emgId,
               emergency_id: emgId,
               tripId: `trip_${emgId}`,
-              trackingToken: tok,
-              tracking_token: tok,
               lat: activeOrigin.lat,
               lng: activeOrigin.lng,
               latitude: activeOrigin.lat,
               longitude: activeOrigin.lng,
               route_geometry: res.points,
               route_source: 'osrm',
-              route_recalculated: true,
               distance_km: res.distanceKm,
-              distance_meters: res.distanceMeters,
               total_distance_km: res.distanceKm,
-              total_distance_meters: res.distanceMeters,
               eta: res.etaMins,
               eta_seconds: res.durationSeconds,
-              status,
               timestamp: new Date().toISOString()
             });
           }
@@ -546,25 +541,20 @@ export default function AmbulanceApp() {
 
   const respondToAssignment = async (accepted) => {
     try {
-      const assignToken = assignment.tracking_token || assignment.trackingToken;
       if (socket && assignment) {
         socket.emit('driver_status_update', {
           ambulance_id: ambulanceId,
           emergency_id: assignment.emergency_id,
-          tracking_token: assignToken,
           status: accepted ? 'en_route_to_patient' : 'idle'
         });
       }
 
-      const respHeaders = { 'Content-Type': 'application/json' };
-      if (assignToken) respHeaders['X-Tracking-Token'] = assignToken;
       const resp = await fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/respond`, {
         method: 'POST',
-        headers: respHeaders,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           accepted,
           emergency_id: assignment.emergency_id,
-          tracking_token: assignToken,
           patient_location: assignment.patient_location,
           emergency_type: assignment.emergency_type,
           severity: assignment.severity,
@@ -615,22 +605,18 @@ export default function AmbulanceApp() {
 
   const updateStatus = async (newStatus) => {
     try {
-      const curTok = assignment?.tracking_token || assignment?.trackingToken;
       if (socket && assignment) {
         socket.emit('driver_status_update', {
           ambulance_id: ambulanceId,
           emergency_id: assignment.emergency_id,
-          tracking_token: curTok,
           status: newStatus
         });
       }
 
-      const statusHeaders = { 'Content-Type': 'application/json' };
-      if (curTok) statusHeaders['X-Tracking-Token'] = curTok;
       await fetch(`${API_BASE_URL}/api/ambulance/${ambulanceId}/status`, {
         method: 'POST',
-        headers: statusHeaders,
-        body: JSON.stringify({ status: newStatus, emergency_id: assignment?.emergency_id, tracking_token: curTok })
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: newStatus, emergency_id: assignment?.emergency_id })
       });
       if (newStatus === 'en_route_to_hospital') {
         setRoadRoute([]);

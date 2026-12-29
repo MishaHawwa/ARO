@@ -9,8 +9,6 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 import random
 import time
 from datetime import datetime, timezone
-import hashlib
-import hmac
 import secrets
 import math
 import os
@@ -43,80 +41,16 @@ def handle_exception(e):
 
 
 _ambulance_rate_limits = {}
-_route_update_limits = {}
-_idle_ambulance_tracking = {}
-
-GPS_RATE_LIMIT_SECONDS = 0.7
-ROUTE_UPDATE_COOLDOWN_SECONDS = 8.0
-MAX_ROUTE_POINTS = 2500
-MAX_GPS_ACCURACY_METERS = 250.0
-MAX_FUTURE_TIMESTAMP_DRIFT_SECONDS = 15.0
-MAX_STALE_TIMESTAMP_AGE_SECONDS = 90.0
-
-HOSPITAL_PASSCODE = os.environ.get('HOSPITAL_PASSCODE', '1234')
-_HOSPITAL_AUTH_SECRET = os.environ.get('HOSPITAL_AUTH_SECRET') or secrets.token_hex(32)
-_VALID_HOSPITAL_TOKENS = set()
-
-def _issue_hospital_token():
-    nonce = secrets.token_urlsafe(24)
-    sig = hmac.new(_HOSPITAL_AUTH_SECRET.encode('utf-8'), nonce.encode('utf-8'), hashlib.sha256).hexdigest()
-    tok = f"{nonce}.{sig}"
-    _VALID_HOSPITAL_TOKENS.add(tok)
-    return tok
-
-def _is_valid_hospital_token(token):
-    if not token or not isinstance(token, str) or '.' not in token:
-        return False
-    nonce, sig = token.rsplit('.', 1)
-    expected_sig = hmac.new(_HOSPITAL_AUTH_SECRET.encode('utf-8'), nonce.encode('utf-8'), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
-        return False
-    return token in _VALID_HOSPITAL_TOKENS
-
-def _is_valid_tracking_token(expected, provided):
-    if not expected:
-        return True
-    if not provided or not isinstance(provided, str):
-        return False
-    return secrets.compare_digest(provided, str(expected))
-
-def _extract_valid_ambulance_location(active, amb=None):
-    """Return (valid_ambulance_loc_or_None, tracking_status) without ever falling back to patient_location."""
-    tracking_info = active.get('tracking', {}) or {}
-    candidates = [
-        active.get('ambulance_location'),
-        tracking_info.get('latest_location'),
-        amb.get('location') if isinstance(amb, dict) else None
-    ]
-    raw_status = tracking_info.get('status') or 'waiting'
-    for cand in candidates:
-        if isinstance(cand, dict) and 'lat' in cand and 'lng' in cand:
-            ok, lat, lng = validate_coordinates(cand.get('lat'), cand.get('lng'))
-            if ok:
-                loc = {'lat': lat, 'lng': lng}
-                if cand.get('accuracy') is not None:
-                    loc['accuracy'] = cand.get('accuracy')
-                if cand.get('heading') is not None:
-                    loc['heading'] = cand.get('heading')
-                if cand.get('speed') is not None:
-                    loc['speed'] = cand.get('speed')
-                return loc, raw_status
-    eff_status = 'waiting' if raw_status == 'waiting' else 'unavailable'
-    return None, eff_status
 
 def get_utc_iso():
     return datetime.now(timezone.utc).isoformat()
 
 def validate_coordinates(lat, lng):
-    """Validate latitude and longitude ranges (strictly rejecting booleans, NaN, and Inf)."""
-    if isinstance(lat, bool) or isinstance(lng, bool):
-        return False, None, None
+    """Validate latitude and longitude ranges."""
     try:
         lat_f = float(lat)
         lng_f = float(lng)
     except (TypeError, ValueError):
-        return False, None, None
-    if not (math.isfinite(lat_f) and math.isfinite(lng_f)):
         return False, None, None
     if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
         return False, None, None
@@ -548,16 +482,17 @@ def fetch_ambulances(force_refresh=False):
         for a in data:
             lat = a.get("location_lat")
             lng = a.get("location_lng")
-            ok_db, lat_db, lng_db = validate_coordinates(lat, lng)
-            loc_obj = {"lat": lat_db, "lng": lng_db} if ok_db else None
-            if loc_obj is None:
+            if lat is None or lng is None:
+                # Fallback to matching default ambulance or Bhatkal center
                 def_match = next((d for d in DEFAULT_AMBULANCES if d['id'] == a.get('id')), None)
-                if def_match and isinstance(def_match.get('location'), dict):
-                    loc_obj = dict(def_match['location'])
+                if def_match and 'location' in def_match:
+                    lat, lng = def_match['location']['lat'], def_match['location']['lng']
+                else:
+                    lat, lng = 13.9780, 74.5520
             formatted_ambulances.append({
                 "id": a.get("id"),
                 "name": a.get("name") or f"Unit {str(a.get('id', ''))[:8]}",
-                "location": loc_obj,
+                "location": {"lat": lat, "lng": lng},
                 "available": a.get("available", True),
                 "phone": a.get("phone", "+919110853440"),
                 "driver_status": a.get("driver_status", "idle"),
@@ -1148,13 +1083,15 @@ def handle_emergency():
     for s in hospital_scores:
         s['assigned'] = (s['hospital_id'] == best_hospital['id'])
     
-    # Find nearest available ambulance with valid coordinates to patient (global, location-agnostic)
+    # Find nearest available ambulance to patient
     ambulances = fetch_ambulances()
     for a in ambulances:
         if not a.get('location') or not isinstance(a['location'], dict):
             def_match = next((d for d in DEFAULT_AMBULANCES if d['id'] == a.get('id')), None)
-            if def_match and isinstance(def_match.get('location'), dict):
+            if def_match and 'location' in def_match:
                 a['location'] = def_match['location'].copy()
+            else:
+                a['location'] = {'lat': 13.9780, 'lng': 74.5520}
 
     available_ambulances = [a for a in ambulances if a.get('available', True)]
     if not available_ambulances:
@@ -1165,18 +1102,11 @@ def handle_emergency():
             a['driver_status'] = 'idle'
             a['current_emergency_id'] = None
         available_ambulances = ambulances
-
-    located_ambulances = [
-        a for a in available_ambulances
-        if isinstance(a.get('location'), dict) and validate_coordinates(a['location'].get('lat'), a['location'].get('lng'))[0]
-    ]
-    if not located_ambulances:
-        return jsonify({'error': 'No ambulance with valid GPS coordinates is currently available.'}), 503
-
-    for a in located_ambulances:
+    
+    for a in available_ambulances:
         a['dist_to_patient'] = calculate_distance(patient_location, a['location'])
-    located_ambulances.sort(key=lambda a: a['dist_to_patient'])
-    nearest_ambulance = located_ambulances[0]
+    available_ambulances.sort(key=lambda a: a['dist_to_patient'])
+    nearest_ambulance = available_ambulances[0]
     
     # Mark ambulance as allocated
     emergency_id = str(uuid.uuid4())
@@ -1191,19 +1121,19 @@ def handle_emergency():
         'driver_status': 'notified'
     })
     
-    # Estimated time-of-day baseline factor (not live traffic unless Google API key is configured)
+    # Current time factor for traffic
     current_hour = datetime.now().hour
-    if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:
-        time_factor = 0.4
-    elif 10 <= current_hour <= 16:
-        time_factor = 0.2
-    else:
-        time_factor = 0.1
+    if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:  # School/work hours
+        time_factor = 0.4  # Moderate traffic
+    elif 10 <= current_hour <= 16:  # Normal day hours
+        time_factor = 0.2  # Light traffic
+    else:  # Night/early morning
+        time_factor = 0.1  # Very light traffic
 
-    # Optional Google Distance Matrix factor (returns neutral 0.15 baseline if unconfigured)
+    # Real-time traffic factor
     traffic_factor = get_traffic_factor(nearest_ambulance['location'], best_hospital['location'])
 
-    # Compute road routes (OSRM) + separate ML Random Forest estimate
+    # Compute genuine road routes + ML Random Forest estimates (preserving ML research pipeline)
     patient_leg = compute_leg_routing_metrics(nearest_ambulance['location'], patient_location, traffic_factor, time_factor)
     hospital_leg = compute_leg_routing_metrics(patient_location, best_hospital['location'], traffic_factor, time_factor)
 
@@ -1212,9 +1142,6 @@ def handle_emergency():
     eta_to_patient = patient_leg['eta_minutes']
     eta_to_patient_s = patient_leg['duration_seconds']
     ml_eta_to_patient = patient_leg['ml_eta_minutes']
-    eta_source_patient = patient_leg['eta_source']
-    eta_is_estimate_patient = patient_leg['eta_is_estimate']
-    osrm_eta_patient = patient_leg['osrm_eta_minutes']
 
     distance_to_hospital = hospital_leg['distance_km']
     eta_to_hospital = hospital_leg['eta_minutes']
@@ -1249,9 +1176,6 @@ def handle_emergency():
         'patient_location': patient_location,
         'eta': eta_to_patient,
         'eta_seconds': eta_to_patient_s,
-        'eta_source': eta_source_patient,
-        'eta_is_estimate': eta_is_estimate_patient,
-        'osrm_eta': osrm_eta_patient,
         'ml_eta': ml_eta_to_patient,
         'total_eta': total_eta,
         'distance': distance_to_patient,
@@ -1289,9 +1213,6 @@ def handle_emergency():
         'driver_status': 'notified',
         'eta': eta_to_patient,
         'eta_seconds': eta_to_patient_s,
-        'eta_source': eta_source_patient,
-        'eta_is_estimate': eta_is_estimate_patient,
-        'osrm_eta': osrm_eta_patient,
         'ml_eta': ml_eta_to_patient,
         'distance_km': distance_to_patient,
         'distance_meters': distance_to_patient_m,
@@ -1304,8 +1225,6 @@ def handle_emergency():
         'hospital_route_geometry': hospital_leg['route_geometry'],
         'route_source': patient_leg['route_source'],
         'last_route_fetch_ts': now_epoch,
-        'route_updated_ts': now_epoch,
-        'route_updated_device_ts': None,
         'tracking': {
             'status': 'waiting',
             'latest_location': {
@@ -1354,101 +1273,19 @@ def handle_emergency():
     }
     socketio.emit('hospital_new_emergency', hospital_payload, room=f"hospital:{best_hospital['id']}")
     socketio.emit('hospital_new_emergency', hospital_payload, room=f"hospital_{best_hospital['id']}")
+    socketio.emit('hospital_new_emergency', hospital_payload)
 
     # Notify the ambulance driver app in real time
     notify_ambulance(nearest_ambulance, response)
 
     return jsonify(response)
 
-@app.route('/api/emergency/<emergency_id>', methods=['GET'])
-def get_emergency_snapshot(emergency_id):
-    """Return authoritative current state snapshot for an active or recently concluded emergency."""
-    clean_id = str(emergency_id).replace('trip_', '')
-    active = ACTIVE_EMERGENCIES.get(clean_id)
-    if not active:
-        return jsonify({'error': f'Emergency {emergency_id} not found'}), 404
-
-    auth_header = request.headers.get('Authorization', '')
-    bearer_token = auth_header[7:].strip() if auth_header.startswith('Bearer ') else None
-    req_token = request.headers.get('X-Tracking-Token') or bearer_token
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), req_token):
-        return jsonify({'error': 'Invalid or missing tracking authorization token', 'code': 'UNAUTHORIZED'}), 401
-
-    amb_id = active.get('ambulance_id')
-    amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
-    tracking_info = active.get('tracking', {})
-    latest_loc, eff_tracking_status = _extract_valid_ambulance_location(active, amb)
-
-    phase = active.get('phase', 'to_patient')
-    target = active.get('hospital_location') if phase == 'to_hospital' else active.get('patient_location')
-    cur_route = active.get('route_geometry')
-    route_origin_mismatch = False
-    if cur_route and len(cur_route) >= 2 and latest_loc and 'lat' in latest_loc and 'lng' in latest_loc:
-        if _haversine_meters(latest_loc['lat'], latest_loc['lng'], cur_route[0]['lat'], cur_route[0]['lng']) > 75.0:
-            route_origin_mismatch = True
-
-    if phase not in ('arrived', 'admitted') and latest_loc and target and 'lat' in latest_loc and 'lng' in target:
-        if not cur_route or active.get('distance_km') in (None, 0) or (route_origin_mismatch and not active.get('driver_route_synced')):
-            leg = compute_leg_routing_metrics(latest_loc, target)
-            active['distance_km'] = leg['distance_km']
-            active['distance_meters'] = leg['distance_meters']
-            active['remaining_distance_meters'] = leg['distance_meters']
-            active['total_distance_km'] = leg['distance_km']
-            active['total_distance_meters'] = leg['distance_meters']
-            active['total_duration_seconds'] = leg['duration_seconds']
-            active['eta'] = leg['eta_minutes']
-            active['eta_seconds'] = leg['duration_seconds']
-            active['remaining_eta_seconds'] = leg['duration_seconds']
-            active['eta_source'] = leg['eta_source']
-            active['eta_is_estimate'] = leg['eta_is_estimate']
-            active['osrm_eta'] = leg['osrm_eta_minutes']
-            if leg['route_geometry']:
-                active['route_geometry'] = leg['route_geometry']
-                active['route_source'] = leg['route_source']
-
-    return jsonify({
-        'emergency_id': clean_id,
-        'trip_id': active.get('trip_id') or f"trip_{clean_id}",
-        'ambulance_id': amb_id,
-        'ambulance': {
-            'id': amb_id,
-            'name': (amb.get('name') if amb else None) or 'Ambulance Unit',
-            'location': latest_loc
-        },
-        'ambulance_location': latest_loc,
-        'patient_location': active.get('patient_location'),
-        'hospital': active.get('hospital'),
-        'hospital_location': active.get('hospital_location'),
-        'status': active.get('status', 'Ambulance Dispatched'),
-        'phase': phase,
-        'eta': active.get('eta'),
-        'eta_seconds': active.get('remaining_eta_seconds', active.get('eta_seconds')),
-        'eta_source': active.get('eta_source', 'osrm' if active.get('route_source') == 'osrm' else 'estimated_fallback'),
-        'eta_is_estimate': active.get('eta_is_estimate', active.get('route_source') != 'osrm'),
-        'osrm_eta': active.get('osrm_eta'),
-        'ml_eta': active.get('ml_eta'),
-        'distance_km': active.get('distance_km'),
-        'distance_meters': active.get('remaining_distance_meters', active.get('distance_meters')),
-        'total_distance_km': active.get('total_distance_km'),
-        'total_distance_meters': active.get('total_distance_meters'),
-        'route_geometry': active.get('route_geometry'),
-        'hospital_route_geometry': active.get('hospital_route_geometry'),
-        'route_source': active.get('route_source', 'unavailable'),
-        'er_acknowledged': active.get('er_acknowledged', False),
-        'er_bay': active.get('er_bay'),
-        'er_notes': active.get('er_notes'),
-        'tracking_status': eff_tracking_status,
-        'timestamp': tracking_info.get('last_update_iso') or get_utc_iso()
-    })
-
-
 @app.route('/api/hospital/verify-passcode', methods=['POST'])
 def verify_hospital_passcode():
     data = request.json or {}
     passcode = str(data.get('passcode', '')).strip()
-    if secrets.compare_digest(passcode, HOSPITAL_PASSCODE):
-        hospital_token = _issue_hospital_token()
-        return jsonify({'valid': True, 'hospital_token': hospital_token, 'message': 'Hospital access granted'})
+    if passcode == '1234':
+        return jsonify({'valid': True, 'message': 'Hospital access granted'})
     return jsonify({'valid': False, 'error': 'Invalid passcode'}), 401
 
 @app.route('/api/hospitals', methods=['GET'])
@@ -1458,9 +1295,6 @@ def get_hospitals():
 @app.route('/api/hospitals/<hospital_id>/resources', methods=['PATCH', 'POST'])
 def update_hospital_resources(hospital_id):
     data = request.json or {}
-    hosp_token = request.headers.get('X-Hospital-Token') or data.get('hospital_token') or data.get('hospitalToken')
-    if not _is_valid_hospital_token(hosp_token):
-        return jsonify({'error': 'Invalid or missing hospital authorization token', 'code': 'UNAUTHORIZED'}), 401
     hospitals = fetch_hospitals()
     target = next((h for h in hospitals if str(h.get('id')) == str(hospital_id)), None)
     if not target:
@@ -1529,10 +1363,6 @@ def update_hospital_resources(hospital_id):
 @app.route('/api/hospital/acknowledge-emergency', methods=['POST'])
 def hospital_acknowledge_emergency():
     data = request.json or {}
-    hosp_token = request.headers.get('X-Hospital-Token') or data.get('hospital_token') or data.get('hospitalToken')
-    if not _is_valid_hospital_token(hosp_token):
-        return jsonify({'error': 'Invalid or missing hospital authorization token', 'code': 'UNAUTHORIZED'}), 401
-
     emergency_id = data.get('emergency_id') or data.get('emergencyId')
     hospital_id = data.get('hospital_id') or data.get('hospitalId')
     er_bay = data.get('er_bay') or data.get('bay') or 'Bay 1 (Trauma)'
@@ -1550,37 +1380,23 @@ def hospital_acknowledge_emergency():
         'timestamp': datetime.utcnow().isoformat()
     }
 
-    eff_amb_id = None
-    eff_hosp_id = hospital_id
     if emergency_id in ACTIVE_EMERGENCIES:
         emg = ACTIVE_EMERGENCIES[emergency_id]
         emg['er_acknowledged'] = True
         emg['er_bay'] = er_bay
         emg['er_notes'] = notes
         emg['er_acknowledged_at'] = payload['timestamp']
-        eff_amb_id = emg.get('ambulance_id')
-        if not eff_hosp_id and isinstance(emg.get('hospital'), dict):
-            eff_hosp_id = emg['hospital'].get('id')
 
     socketio.emit('er_acknowledged', payload, room=f"trip_{emergency_id}")
-    socketio.emit('er_acknowledged', payload, room=f"emergency:{emergency_id}")
-    socketio.emit('er_acknowledged', payload, room=f"emergency_{emergency_id}")
-    if eff_hosp_id:
-        socketio.emit('er_acknowledged', payload, room=f"hospital:{eff_hosp_id}")
-        socketio.emit('er_acknowledged', payload, room=f"hospital_{eff_hosp_id}")
-    if eff_amb_id:
-        socketio.emit('er_acknowledged', payload, room=f"ambulance:{eff_amb_id}")
-        socketio.emit('er_acknowledged', payload, room=f"ambulance_{eff_amb_id}")
+    socketio.emit('er_acknowledged', payload)
+    if hospital_id:
+        socketio.emit('er_acknowledged', payload, room=f"hospital:{hospital_id}")
 
     return jsonify({'ok': True, 'acknowledged': True, 'data': payload})
 
 @app.route('/api/hospital/admit-patient', methods=['POST'])
 def hospital_admit_patient():
     data = request.json or {}
-    hosp_token = request.headers.get('X-Hospital-Token') or data.get('hospital_token') or data.get('hospitalToken')
-    if not _is_valid_hospital_token(hosp_token):
-        return jsonify({'error': 'Invalid or missing hospital authorization token', 'code': 'UNAUTHORIZED'}), 401
-
     emergency_id = data.get('emergency_id') or data.get('emergencyId')
     hospital_id = data.get('hospital_id') or data.get('hospitalId')
     bed_type = data.get('bed_type', 'general').lower()
@@ -1635,10 +1451,9 @@ def hospital_admit_patient():
             'current_emergency_id': None
         })
 
-    eff_hosp_id = hospital_id or (target_hospital['id'] if target_hospital else None)
     admit_payload = {
         'emergency_id': emergency_id,
-        'hospital_id': eff_hosp_id,
+        'hospital_id': hospital_id or (target_hospital['id'] if target_hospital else None),
         'hospital': target_hospital,
         'bed_type': bed_type,
         'ambulance_id': ambulance_id,
@@ -1647,17 +1462,8 @@ def hospital_admit_patient():
     }
 
     socketio.emit('patient_admitted', admit_payload, room=f"trip_{emergency_id}")
-    socketio.emit('patient_admitted', admit_payload, room=f"emergency:{emergency_id}")
-    socketio.emit('patient_admitted', admit_payload, room=f"emergency_{emergency_id}")
-    socketio.emit('ambulance_arrived', {'emergency_id': emergency_id}, room=f"trip_{emergency_id}")
-    socketio.emit('ambulance_arrived', {'emergency_id': emergency_id}, room=f"emergency:{emergency_id}")
-    socketio.emit('ambulance_arrived', {'emergency_id': emergency_id}, room=f"emergency_{emergency_id}")
-    if eff_hosp_id:
-        socketio.emit('patient_admitted', admit_payload, room=f"hospital:{eff_hosp_id}")
-        socketio.emit('patient_admitted', admit_payload, room=f"hospital_{eff_hosp_id}")
-    if ambulance_id:
-        socketio.emit('patient_admitted', admit_payload, room=f"ambulance:{ambulance_id}")
-        socketio.emit('patient_admitted', admit_payload, room=f"ambulance_{ambulance_id}")
+    socketio.emit('patient_admitted', admit_payload)
+    socketio.emit('ambulance_arrived', {'emergency_id': emergency_id})
     if target_hospital:
         socketio.emit('hospital_resources_updated', {
             'hospital_id': target_hospital['id'],
@@ -1689,35 +1495,23 @@ def _haversine_meters(lat1, lng1, lat2, lng2):
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
-def validate_route_geometry(route_points):
-    """Strictly validate and normalize route geometry (bounds, point count, coordinate structure)."""
-    if not isinstance(route_points, list):
-        return False, [], 'Route geometry must be a list of coordinates'
-    if len(route_points) < 2:
-        return False, [], 'Route geometry must contain at least 2 points'
-    if len(route_points) > MAX_ROUTE_POINTS:
-        return False, [], f'Route geometry exceeds maximum length of {MAX_ROUTE_POINTS} points'
-
+def _normalize_route_points(route_points):
+    """Normalize route geometry into [{'lat': float, 'lng': float}, ...]."""
+    if not route_points or not isinstance(route_points, list):
+        return []
     normalized = []
-    for idx, pt in enumerate(route_points):
+    for pt in route_points:
         if isinstance(pt, dict):
             lat = pt.get('lat') if pt.get('lat') is not None else pt.get('latitude')
             lng = pt.get('lng') if pt.get('lng') is not None else pt.get('longitude')
         elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
             lat, lng = pt[0], pt[1]
         else:
-            return False, [], f'Malformed coordinate object at route index {idx}'
+            continue
         ok, lat_f, lng_f = validate_coordinates(lat, lng)
-        if not ok:
-            return False, [], f'Invalid coordinate at route index {idx}'
-        normalized.append({'lat': lat_f, 'lng': lng_f})
-    return True, normalized, None
-
-
-def _normalize_route_points(route_points):
-    """Normalize validated route geometry into [{'lat': float, 'lng': float}, ...]."""
-    ok, pts, _ = validate_route_geometry(route_points)
-    return pts if ok else []
+        if ok:
+            normalized.append({'lat': lat_f, 'lng': lng_f})
+    return normalized
 
 
 def _project_point_to_segment(px, py, ax, ay, bx, by):
@@ -1814,43 +1608,28 @@ def fetch_osrm_route(start_loc, end_loc):
             if resp.status != 200:
                 return None, None, None
             data = _json.loads(resp.read().decode('utf-8'))
-            if data.get('code') not in (None, 'Ok'):
-                return None, None, None
             routes = data.get('routes') or []
             if routes and routes[0].get('geometry', {}).get('coordinates'):
                 coords = routes[0]['geometry']['coordinates']
-                if isinstance(coords, list) and 2 <= len(coords) <= MAX_ROUTE_POINTS:
-                    points = []
-                    valid_geom = True
-                    for c in coords:
-                        if not isinstance(c, (list, tuple)) or len(c) < 2:
-                            valid_geom = False
-                            break
-                        ok_c, pt_lat, pt_lng = validate_coordinates(c[1], c[0])
-                        if not ok_c:
-                            valid_geom = False
-                            break
-                        points.append({'lat': pt_lat, 'lng': pt_lng})
-                    if valid_geom and len(points) >= 2:
-                        dist_m = float(routes[0].get('distance') or 0.0)
-                        dur_s = float(routes[0].get('duration') or 0.0)
-                        if not math.isfinite(dist_m) or dist_m <= 0.0:
-                            dist_m = sum(
-                                _haversine_meters(points[i]['lat'], points[i]['lng'], points[i + 1]['lat'], points[i + 1]['lng'])
-                                for i in range(len(points) - 1)
-                            )
-                        if not math.isfinite(dur_s) or dur_s < 0.0:
-                            dur_s = max(10.0, (dist_m / 1000.0 / 35.0) * 3600.0)
-                        result = (points, dist_m, dur_s)
-                        _osrm_cache[cache_key] = {'ts': now, 'result': result}
-                        return result
+                if len(coords) >= 2:
+                    points = [{'lat': float(c[1]), 'lng': float(c[0])} for c in coords]
+                    dist_m = float(routes[0].get('distance') or 0.0)
+                    dur_s = float(routes[0].get('duration') or 0.0)
+                    if dist_m <= 0.0:
+                        dist_m = sum(
+                            _haversine_meters(points[i]['lat'], points[i]['lng'], points[i + 1]['lat'], points[i + 1]['lng'])
+                            for i in range(len(points) - 1)
+                        )
+                    result = (points, dist_m, dur_s)
+                    _osrm_cache[cache_key] = {'ts': now, 'result': result}
+                    return result
     except Exception as e:
         print(f"[OSRM Route Error]: {e}")
     return None, None, None
 
 
 def compute_leg_routing_metrics(origin, destination, traffic_factor=0.15, time_factor=0.2):
-    """Compute OSRM driving route + distance + duration, keeping ML Random Forest ETA separately transparent."""
+    """Compute OSRM driving route + distance + duration, keeping ML Random Forest ETA synchronized."""
     pts, road_dist_m, road_dur_s = fetch_osrm_route(origin, destination)
     if pts and road_dist_m is not None and road_dur_s is not None:
         dist_km = road_dist_m / 1000.0
@@ -1861,9 +1640,6 @@ def compute_leg_routing_metrics(origin, destination, traffic_factor=0.15, time_f
         return {
             'route_geometry': pts,
             'route_source': 'osrm',
-            'eta_source': 'osrm',
-            'eta_is_estimate': False,
-            'osrm_eta_minutes': eta_mins,
             'distance_km': round(dist_km, 2),
             'distance_meters': dist_m,
             'duration_seconds': dur_s,
@@ -1871,7 +1647,7 @@ def compute_leg_routing_metrics(origin, destination, traffic_factor=0.15, time_f
             'ml_eta_minutes': ml_eta_mins
         }
 
-    # Graceful offline / routing-failure fallback (estimated speed fallback, never emits fake geometry)
+    # Graceful offline / routing-failure fallback (never emits fake geometry)
     crow_km = calculate_distance(origin, destination)
     est_road_km = max(0.05, crow_km * 1.25)
     ml_eta_mins = predict_eta(est_road_km, traffic_factor, time_factor)
@@ -1879,9 +1655,6 @@ def compute_leg_routing_metrics(origin, destination, traffic_factor=0.15, time_f
     return {
         'route_geometry': None,
         'route_source': 'unavailable',
-        'eta_source': 'estimated_fallback',
-        'eta_is_estimate': True,
-        'osrm_eta_minutes': None,
         'distance_km': round(est_road_km, 2),
         'distance_meters': int(round(est_road_km * 1000.0)),
         'duration_seconds': dur_s,
@@ -1955,7 +1728,13 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
         return {'error': 'Unknown ambulance'}
 
     ambulance['driver_status'] = status
-    emergency_id, active = _resolve_active_emergency(emergency_id, ambulance_id)
+    active = ACTIVE_EMERGENCIES.get(emergency_id)
+    if not active:
+        for e_id, e_info in ACTIVE_EMERGENCIES.items():
+            if e_info.get('ambulance_id') == ambulance_id:
+                active = e_info
+                emergency_id = e_id
+                break
 
     if status in ['en_route_to_hospital', 'picked_up']:
         phase = 'to_hospital'
@@ -2000,13 +1779,8 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
         route_geom = leg['route_geometry']
         route_src = leg['route_source']
         if active:
-            now_s = time.time()
             active['route_geometry'] = route_geom
             active['route_source'] = route_src
-            active['eta_source'] = leg['eta_source']
-            active['eta_is_estimate'] = leg['eta_is_estimate']
-            active['osrm_eta'] = leg['osrm_eta_minutes']
-            active['driver_route_synced'] = True
             active['total_distance_km'] = remaining_dist
             active['total_distance_meters'] = remaining_dist_m
             active['total_duration_seconds'] = remaining_eta_s
@@ -2017,16 +1791,12 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
             active['eta_seconds'] = remaining_eta_s
             active['remaining_eta_seconds'] = remaining_eta_s
             active['ml_eta'] = leg['ml_eta_minutes']
-            active['last_route_fetch_ts'] = now_s
-            active['route_updated_ts'] = now_s
-            active['route_updated_device_ts'] = None
+            active['last_route_fetch_ts'] = time.time()
 
-    eff_eta = 0 if phase == 'arrived' else (remaining_eta if remaining_eta is not None else (active.get('eta') if active else None))
-    eff_eta_s = 0 if phase == 'arrived' else (remaining_eta_s if remaining_eta_s is not None else (eff_eta * 60 if eff_eta is not None else None))
-    eff_dist = 0.0 if phase == 'arrived' else (remaining_dist if remaining_dist is not None else (active.get('distance_km') if active else None))
-    eff_dist_m = 0 if phase == 'arrived' else (remaining_dist_m if remaining_dist_m is not None else (int(round(eff_dist * 1000.0)) if eff_dist is not None else None))
-    eff_eta_src = 'arrived' if phase == 'arrived' else (active.get('eta_source') if active else ('osrm' if route_src == 'osrm' else 'estimated_fallback'))
-    eff_eta_est = False if phase == 'arrived' else (active.get('eta_is_estimate') if active else (route_src != 'osrm'))
+    eff_eta = 0 if phase == 'arrived' else (remaining_eta if remaining_eta is not None else (active.get('eta') if active else 5))
+    eff_eta_s = 0 if phase == 'arrived' else (remaining_eta_s if remaining_eta_s is not None else (eff_eta * 60))
+    eff_dist = 0.0 if phase == 'arrived' else (remaining_dist if remaining_dist is not None else (active.get('distance_km') if active else 2.0))
+    eff_dist_m = 0 if phase == 'arrived' else (remaining_dist_m if remaining_dist_m is not None else int(round(eff_dist * 1000.0)))
     trip_id = f"trip_{emergency_id}" if emergency_id else None
 
     payload = {
@@ -2050,10 +1820,6 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
         'phase': phase,
         'eta': eff_eta,
         'eta_seconds': eff_eta_s,
-        'eta_source': eff_eta_src,
-        'eta_is_estimate': eff_eta_est,
-        'osrm_eta': active.get('osrm_eta') if active else None,
-        'ml_eta': active.get('ml_eta') if active else None,
         'distanceKm': eff_dist,
         'distance_km': eff_dist,
         'distanceMeters': eff_dist_m,
@@ -2062,7 +1828,6 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
         'total_distance_meters': active.get('total_distance_meters', eff_dist_m) if active else eff_dist_m,
         'route_geometry': route_geom,
         'route_source': route_src,
-        'route_recalculated': bool(phase != 'arrived' and route_geom),
         'isRealtime': True,
         'is_realtime': True,
         'timestamp': get_utc_iso()
@@ -2082,36 +1847,29 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
     socketio.emit('ambulance:location:updated', payload, room=f"ambulance_{ambulance_id}")
 
     if phase == 'arrived':
-        if active:
-            active['eta'] = 0
-            active['eta_seconds'] = 0
-            active['remaining_eta_seconds'] = 0
-            active['distance_km'] = 0.0
-            active['distance_meters'] = 0
-            active['remaining_distance_meters'] = 0
         arrived_payload = {
             'emergencyId': emergency_id,
             'emergency_id': emergency_id,
-            'tripId': trip_id,
-            'trip_id': trip_id,
             'message': 'Ambulance arrived safely at hospital',
             'timestamp': get_utc_iso()
         }
         if emergency_id:
-            socketio.emit('ambulance_arrived', arrived_payload, room=trip_id)
             socketio.emit('ambulance_arrived', arrived_payload, room=f"emergency:{emergency_id}")
             socketio.emit('ambulance_arrived', arrived_payload, room=f"emergency_{emergency_id}")
-            stopped_payload = {
+            socketio.emit('tracking:stopped', {
                 'emergencyId': emergency_id,
                 'emergency_id': emergency_id,
-                'tripId': trip_id,
                 'ambulanceId': ambulance_id,
                 'reason': 'arrived_at_hospital',
                 'timestamp': get_utc_iso()
-            }
-            socketio.emit('tracking:stopped', stopped_payload, room=trip_id)
-            socketio.emit('tracking:stopped', stopped_payload, room=f"emergency:{emergency_id}")
-            socketio.emit('tracking:stopped', stopped_payload, room=f"emergency_{emergency_id}")
+            }, room=f"emergency:{emergency_id}")
+            socketio.emit('tracking:stopped', {
+                'emergencyId': emergency_id,
+                'emergency_id': emergency_id,
+                'ambulanceId': ambulance_id,
+                'reason': 'arrived_at_hospital',
+                'timestamp': get_utc_iso()
+            }, room=f"emergency_{emergency_id}")
 
         ambulance['available'] = True
         ambulance['current_emergency_id'] = None
@@ -2125,143 +1883,16 @@ def process_ambulance_status_change(ambulance_id, emergency_id, status):
     return {'ok': True, 'status': status}
 
 
-def _resolve_active_emergency(emergency_id, amb_id):
-    """Resolve authoritative active emergency by ID, or by unit's current/latest non-completed assignment."""
-    if emergency_id and emergency_id in ACTIVE_EMERGENCIES:
-        return emergency_id, ACTIVE_EMERGENCIES[emergency_id]
-    if amb_id:
-        amb = next((a for a in fetch_ambulances() if a.get('id') == amb_id), None)
-        cur_id = amb.get('current_emergency_id') if amb else None
-        if cur_id and cur_id in ACTIVE_EMERGENCIES:
-            return cur_id, ACTIVE_EMERGENCIES[cur_id]
-        # Prefer latest non-completed emergency assigned to this ambulance
-        for e_id, e_info in reversed(list(ACTIVE_EMERGENCIES.items())):
-            if e_info.get('ambulance_id') == amb_id and e_info.get('phase') not in ('arrived', 'admitted'):
-                return e_id, e_info
-        for e_id, e_info in reversed(list(ACTIVE_EMERGENCIES.items())):
-            if e_info.get('ambulance_id') == amb_id:
-                return e_id, e_info
-    return emergency_id, None
-
-
-def _parse_telemetry_timestamp(raw_ts):
-    """Parse ISO-8601 string or numeric epoch (seconds or ms). Returns (ok, float_epoch_or_None)."""
-    if raw_ts is None or raw_ts == '':
-        return True, None
-    if isinstance(raw_ts, bool):
-        return False, None
-    try:
-        if isinstance(raw_ts, (int, float)):
-            val = float(raw_ts)
-            if not math.isfinite(val) or val < 0:
-                return False, None
-            return True, (val / 1000.0 if val > 1e11 else val)
-        if isinstance(raw_ts, str):
-            s = raw_ts.strip()
-            if s.replace('.', '', 1).isdigit():
-                val = float(s)
-                if not math.isfinite(val) or val < 0:
-                    return False, None
-                return True, (val / 1000.0 if val > 1e11 else val)
-            dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return True, dt.timestamp()
-    except Exception:
-        return False, None
-    return False, None
-
-
-def _validate_telemetry_sample(tracking, amb_id, lat, lng, accuracy, raw_ts, now_time, *, allow_rate_bypass=False):
-    """
-    Shared telemetry validator for BOTH active emergencies and idle fleet updates:
-    - Rejects coarse/negative accuracy (> 250m or < 0)
-    - Rejects invalid, future (> 15s), stale (> 90s), and out-of-order timestamps
-    - Falls back safely to monotonic server ordering when device timestamp is omitted
-    - Enforces GPS rate limiting separately from route recalculation
-    - Rejects impossible > 250 km/h jumps while allowing recovery on 2nd consistent fix
-    """
-    if accuracy is not None:
-        if not math.isfinite(accuracy) or accuracy < 0.0:
-            return False, {'code': 'POOR_GPS_ACCURACY', 'message': 'Invalid negative or non-finite GPS accuracy'}
-        if accuracy > MAX_GPS_ACCURACY_METERS:
-            return False, {
-                'code': 'POOR_GPS_ACCURACY',
-                'message': f'GPS accuracy {accuracy}m exceeds {MAX_GPS_ACCURACY_METERS}m threshold'
-            }
-
-    ts_ok, parsed_device_ts = _parse_telemetry_timestamp(raw_ts)
-    if not ts_ok:
-        return False, {'code': 'INVALID_TIMESTAMP', 'message': 'Malformed GPS device timestamp'}
-
-    if parsed_device_ts is not None:
-        if (parsed_device_ts - now_time) > MAX_FUTURE_TIMESTAMP_DRIFT_SECONDS:
-            return False, {'code': 'FUTURE_TIMESTAMP', 'message': 'Location reading timestamp is too far in the future'}
-        if (now_time - parsed_device_ts) > MAX_STALE_TIMESTAMP_AGE_SECONDS:
-            return False, {'code': 'STALE_READING', 'message': 'Location reading is older than 90 seconds'}
-        prev_device_ts = tracking.get('device_timestamp')
-        if prev_device_ts is not None and (parsed_device_ts < prev_device_ts - 0.5):
-            return False, {'code': 'OUT_OF_ORDER', 'message': 'Out of order GPS reading dropped'}
-
-    last_rate_time = _ambulance_rate_limits.get(amb_id, 0.0)
-    if not allow_rate_bypass and (now_time - last_rate_time) < GPS_RATE_LIMIT_SECONDS:
-        return False, {'code': 'RATE_LIMITED', 'throttled': True, 'message': 'Update rate limit exceeded (max 1 per 0.7s)'}
-
-    has_gps_fix = bool(tracking.get('has_gps_fix'))
-    prev_loc = tracking.get('latest_location') if has_gps_fix else None
-    prev_eff_ts = None
-    if has_gps_fix:
-        prev_eff_ts = tracking.get('device_timestamp') if parsed_device_ts is not None else tracking.get('server_timestamp')
-        if prev_eff_ts is None:
-            prev_eff_ts = tracking.get('server_timestamp') or tracking.get('device_timestamp')
-
-    effective_ts = parsed_device_ts if parsed_device_ts is not None else now_time
-    displacement_meters = 0.0
-
-    if prev_loc and 'lat' in prev_loc and 'lng' in prev_loc:
-        dist_jump_km = calculate_distance({'lat': lat, 'lng': lng}, {'lat': prev_loc['lat'], 'lng': prev_loc['lng']})
-        displacement_meters = dist_jump_km * 1000.0
-        if prev_eff_ts is not None:
-            time_delta_s = max(0.2, (effective_ts - prev_eff_ts))
-            implied_speed_kmh = dist_jump_km / (time_delta_s / 3600.0)
-            if implied_speed_kmh > 250.0 and dist_jump_km > 1.0:
-                candidate = tracking.get('jump_recovery_candidate')
-                recovered = False
-                if candidate and (now_time - candidate['server_ts']) <= 30.0:
-                    cand_dist_km = calculate_distance({'lat': lat, 'lng': lng}, {'lat': candidate['lat'], 'lng': candidate['lng']})
-                    cand_delta_s = max(0.2, effective_ts - candidate['ts'])
-                    cand_speed_kmh = cand_dist_km / (cand_delta_s / 3600.0)
-                    if (cand_speed_kmh <= 250.0 or cand_dist_km <= 1.0) and (accuracy is None or accuracy <= 100.0):
-                        recovered = True
-                if not recovered:
-                    tracking['jump_recovery_candidate'] = {
-                        'lat': lat,
-                        'lng': lng,
-                        'ts': effective_ts,
-                        'server_ts': now_time
-                    }
-                    return False, {
-                        'code': 'IMPOSSIBLE_JUMP',
-                        'message': f'Implied speed {round(implied_speed_kmh)} km/h exceeds 250 km/h threshold'
-                    }
-        tracking.pop('jump_recovery_candidate', None)
-
-    return True, {
-        'parsed_device_ts': parsed_device_ts,
-        'effective_ts': effective_ts,
-        'displacement_meters': displacement_meters,
-        'has_prev_fix': bool(prev_loc)
-    }
-
-
 def process_location_update(data):
     """
     Core validation and ingestion pipeline for live ambulance GPS coordinates.
-    1. Validates coordinates, accuracy, timestamps (missing/future/stale/out-of-order), and speed jumps
-    2. Applies equivalent validation to idle fleet updates
-    3. Enforces assignment & tracking authorization
-    4. Separates GPS update throttling (0.7s) from route recalculation throttling (8.0s)
-    5. Validates route geometry bounds, length, phase, and staleness before broadcasting
+    1. Authenticates & verifies active ambulance assignment
+    2. Validates latitude [-90, 90] and longitude [-180, 180]
+    3. Drops out-of-order and excessively stale (>90s) updates
+    4. Filters impossible jumps (>250 km/h)
+    5. Applies sensible rate limits
+    6. Persists latest accepted position
+    7. Emits to authorized emergency room only
     """
     if not isinstance(data, dict):
         return False, {'code': 'INVALID_PAYLOAD', 'message': 'Payload must be a dictionary'}
@@ -2271,8 +1902,8 @@ def process_location_update(data):
     tracking_token = data.get('trackingToken') or data.get('tracking_token')
 
     # Extract coordinates
-    lat = data.get('latitude') if data.get('latitude') is not None else data.get('lat')
-    lng = data.get('longitude') if data.get('longitude') is not None else data.get('lng')
+    lat = data.get('latitude')
+    lng = data.get('longitude')
     if lat is None or lng is None:
         loc = data.get('location')
         if isinstance(loc, dict):
@@ -2284,63 +1915,36 @@ def process_location_update(data):
         return False, {'code': 'INVALID_COORDINATES', 'message': f'Coordinates ({lat}, {lng}) outside valid range [-90..90, -180..180]'}
 
     # Extract accuracy, heading, speed early
-    raw_acc = data.get('accuracy')
-    raw_hdg = data.get('heading')
-    raw_spd = data.get('speed')
-    accuracy = None
-    if raw_acc is not None and not isinstance(raw_acc, bool):
-        try:
-            val = float(raw_acc)
-            accuracy = round(val, 1) if math.isfinite(val) else float('nan')
-        except (ValueError, TypeError):
-            return False, {'code': 'POOR_GPS_ACCURACY', 'message': 'Malformed GPS accuracy value'}
-    elif isinstance(raw_acc, bool):
-        return False, {'code': 'POOR_GPS_ACCURACY', 'message': 'Invalid boolean GPS accuracy'}
+    accuracy = data.get('accuracy')
+    heading = data.get('heading')
+    speed = data.get('speed')
+    try:
+        accuracy = round(float(accuracy), 1) if accuracy is not None else None
+    except (ValueError, TypeError):
+        accuracy = None
+    try:
+        heading = round(float(heading), 1) if heading is not None else None
+    except (ValueError, TypeError):
+        heading = None
+    try:
+        speed = round(float(speed), 1) if speed is not None else None
+    except (ValueError, TypeError):
+        speed = None
 
-    heading = None
-    if raw_hdg is not None and not isinstance(raw_hdg, bool):
-        try:
-            val = float(raw_hdg)
-            heading = round(val, 1) if math.isfinite(val) else None
-        except (ValueError, TypeError):
-            heading = None
-
-    speed = None
-    if raw_spd is not None and not isinstance(raw_spd, bool):
-        try:
-            val = float(raw_spd)
-            speed = round(val, 1) if math.isfinite(val) else None
-        except (ValueError, TypeError):
-            speed = None
-
-    now_time = time.time()
-    raw_ts = data.get('timestamp') if data.get('timestamp') is not None else data.get('device_timestamp')
-
-    # Find emergency cleanly (preferring explicit ID, then unit's current/non-completed emergency)
-    emergency_id, active = _resolve_active_emergency(emergency_id, amb_id)
+    # Find emergency
+    active = ACTIVE_EMERGENCIES.get(emergency_id)
+    if not active and amb_id:
+        for e_id, e_info in ACTIVE_EMERGENCIES.items():
+            if e_info.get('ambulance_id') == amb_id:
+                active = e_info
+                emergency_id = e_id
+                break
 
     if not active:
-        # If no active emergency, validate and apply idle ambulance hardware GPS
+        # If no active emergency, check if this is an idle ambulance updating its real GPS
         fleet_amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
         def_amb = next((d for d in DEFAULT_AMBULANCES if d['id'] == amb_id), None)
         if fleet_amb or def_amb:
-            idle_tracking = _idle_ambulance_tracking.setdefault(amb_id, {
-                'has_gps_fix': False,
-                'latest_location': {},
-                'device_timestamp': None,
-                'server_timestamp': None
-            })
-            v_ok, v_res = _validate_telemetry_sample(idle_tracking, amb_id, lat, lng, accuracy, raw_ts, now_time)
-            if not v_ok:
-                return False, v_res
-
-            _ambulance_rate_limits[amb_id] = now_time
-            idle_tracking['has_gps_fix'] = True
-            idle_tracking['latest_location'] = {'lat': lat, 'lng': lng}
-            if v_res['parsed_device_ts'] is not None:
-                idle_tracking['device_timestamp'] = v_res['parsed_device_ts']
-            idle_tracking['server_timestamp'] = max(idle_tracking.get('server_timestamp') or 0.0, now_time)
-
             if fleet_amb:
                 fleet_amb['location'] = {'lat': lat, 'lng': lng}
                 if heading is not None: fleet_amb['heading'] = heading
@@ -2359,73 +1963,69 @@ def process_location_update(data):
         return False, {'code': 'EMERGENCY_NOT_FOUND', 'message': f'No active emergency found for ID: {emergency_id}'}
 
     # 1. Assignment check: must be assigned ambulance
-    if not amb_id or active.get('ambulance_id') != amb_id:
+    if active.get('ambulance_id') != amb_id:
         return False, {'code': 'UNAUTHORIZED_AMBULANCE', 'message': f'Ambulance {amb_id} is not assigned to emergency {emergency_id}'}
 
-    # 2. Strict tracking token check (rejects missing, empty, or mismatched tokens)
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        return False, {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'}
+    # 2. Token check if present
+    if active.get('tracking_token') and tracking_token and active['tracking_token'] != tracking_token:
+        return False, {'code': 'UNAUTHORIZED', 'message': 'Invalid tracking authorization token'}
 
+    now_time = time.time()
+
+    # 3. Rate limiting: max 1 update per 0.7s per ambulance
+    last_rate_time = _ambulance_rate_limits.get(amb_id, 0.0)
+    if (now_time - last_rate_time) < 0.7:
+        return False, {'code': 'RATE_LIMITED', 'throttled': True, 'message': 'Update rate limit exceeded (max 1 per 0.7s)'}
+
+    # 4. Device timestamp & out-of-order check
     tracking = active.setdefault('tracking', {
         'status': 'live',
-        'has_gps_fix': False,
         'latest_location': {},
         'device_timestamp': None,
         'server_timestamp': None,
         'last_update_iso': None
     })
 
-    # Inspect route submission & check SEPARATE route recalculation throttle before rate-bypass eligibility
-    has_route_field = ('route_geometry' in data and data.get('route_geometry') is not None) or ('route' in data and data.get('route') is not None)
-    raw_route_geom = data.get('route_geometry') if 'route_geometry' in data and data.get('route_geometry') is not None else data.get('route')
-    validated_route_pts = []
-    is_explicit_route_sync = bool(data.get('route_recalculated'))
+    raw_ts = data.get('timestamp') or data.get('device_timestamp')
+    parsed_device_ts = None
+    if raw_ts:
+        try:
+            if isinstance(raw_ts, (int, float)):
+                parsed_device_ts = float(raw_ts) / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+            elif isinstance(raw_ts, str):
+                dt = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
+                parsed_device_ts = dt.timestamp()
+        except Exception:
+            pass
 
-    if has_route_field:
-        r_ok, validated_route_pts, r_err = validate_route_geometry(raw_route_geom)
-        if not r_ok:
-            return False, {'code': 'INVALID_ROUTE_GEOMETRY', 'message': r_err}
+    if parsed_device_ts:
+        if (now_time - parsed_device_ts) > 90.0:
+            return False, {'code': 'STALE_READING', 'message': 'Location reading is older than 90 seconds'}
+        prev_device_ts = tracking.get('device_timestamp')
+        if prev_device_ts and (parsed_device_ts < prev_device_ts - 0.5):
+            return False, {'code': 'OUT_OF_ORDER', 'message': 'Out of order GPS reading dropped'}
 
-    allow_gps_rate_bypass = False
-    if is_explicit_route_sync:
-        if not has_route_field or len(validated_route_pts) < 2:
-            return False, {'code': 'INVALID_ROUTE_GEOMETRY', 'message': 'route_recalculated requires valid route_geometry'}
-        last_route_sync = _route_update_limits.get(emergency_id, 0.0)
-        cur_has_route = bool(active.get('route_geometry') and len(active.get('route_geometry', [])) >= 2)
-        if cur_has_route and (now_time - last_route_sync) < ROUTE_UPDATE_COOLDOWN_SECONDS:
-            return False, {
-                'code': 'ROUTE_RATE_LIMITED',
-                'throttled': True,
-                'message': f'Route recalculation throttled (cooldown {int(ROUTE_UPDATE_COOLDOWN_SECONDS)}s)'
-            }
-        # Only a non-flooded valid route sync may bypass the 0.7s sub-second GPS tick limit
-        allow_gps_rate_bypass = True
+    # 5. Plausibility / jump check (only between consecutive device GPS updates)
+    prev_loc = tracking.get('latest_location')
+    prev_device_ts = tracking.get('device_timestamp')
+    displacement_meters = 0.0
+    if prev_loc and 'lat' in prev_loc and 'lng' in prev_loc:
+        dist_jump_km = calculate_distance({'lat': lat, 'lng': lng}, {'lat': prev_loc['lat'], 'lng': prev_loc['lng']})
+        displacement_meters = dist_jump_km * 1000.0
+        if prev_device_ts and parsed_device_ts:
+            time_delta_s = max(0.2, (parsed_device_ts - prev_device_ts))
+            implied_speed_kmh = (dist_jump_km / (time_delta_s / 3600.0))
+            if implied_speed_kmh > 250.0 and dist_jump_km > 1.0:
+                return False, {'code': 'IMPOSSIBLE_JUMP', 'message': f'Implied speed {round(implied_speed_kmh)} km/h exceeds 250 km/h threshold'}
 
-    # 3. Validate telemetry sample (accuracy, timestamps, rate limit, jump recovery)
-    v_ok, v_res = _validate_telemetry_sample(
-        tracking,
-        amb_id,
-        lat,
-        lng,
-        accuracy,
-        raw_ts,
-        now_time,
-        allow_rate_bypass=allow_gps_rate_bypass
-    )
-    if not v_ok:
-        return False, v_res
-
-    parsed_device_ts = v_res['parsed_device_ts']
-    displacement_meters = v_res['displacement_meters']
-
-    # Reading accepted - record rate limit & monotonic tracking timestamps
+    # Reading accepted - record rate limit timestamp
     _ambulance_rate_limits[amb_id] = now_time
 
     # Stationary detection (Google Maps navigation behavior):
     # Strictly marked stationary ONLY if displacement < 1.0 meter AND (speed is None or speed < 1.0 km/h).
     # Any movement >= 1.0m is immediately processed as dynamic physical movement.
     is_stationary = False
-    if v_res['has_prev_fix']:
+    if prev_loc:
         if displacement_meters < 1.0:
             if speed is not None:
                 try:
@@ -2453,11 +2053,9 @@ def process_location_update(data):
             d['location'] = {'lat': lat, 'lng': lng}
 
     tracking['status'] = 'live'
-    tracking['has_gps_fix'] = True
     tracking['latest_location'] = current_loc_dict
-    if parsed_device_ts is not None:
-        tracking['device_timestamp'] = parsed_device_ts
-    tracking['server_timestamp'] = max(tracking.get('server_timestamp') or 0.0, now_time)
+    tracking['device_timestamp'] = parsed_device_ts or now_time
+    tracking['server_timestamp'] = now_time
     iso_timestamp = get_utc_iso()
     tracking['last_update_iso'] = iso_timestamp
 
@@ -2465,114 +2063,46 @@ def process_location_update(data):
     if 'ambulance' in active and isinstance(active['ambulance'], dict):
         active['ambulance']['location'] = {'lat': lat, 'lng': lng}
 
-    # Determine Phase, target, ETA & remaining distance cleanly (never regress phase backwards)
+    # Store normalized route geometry only if none or explicitly refreshed by client
+    raw_route_geom = data.get('route_geometry') or data.get('route')
+    if raw_route_geom and isinstance(raw_route_geom, list) and len(raw_route_geom) >= 2:
+        norm_geom = _normalize_route_points(raw_route_geom)
+        if len(norm_geom) >= 2 and not active.get('route_geometry'):
+            active['route_geometry'] = norm_geom
+            if not active.get('route_source') or active.get('route_source') == 'unavailable':
+                active['route_source'] = data.get('route_source', 'osrm')
+
+    # Determine Phase, target, ETA & remaining distance
     phase = active.get('phase', 'to_patient')
     driver_status = data.get('status')
-    if phase == 'to_patient' and driver_status in ['en_route_to_hospital', 'picked_up']:
+    if driver_status in ['en_route_to_hospital', 'picked_up']:
         phase = 'to_hospital'
         active['phase'] = 'to_hospital'
 
     target = None
-    display_status = active.get('status', 'En Route to Patient')
-    if phase in ('arrived', 'admitted'):
-        target = active.get('hospital_location')
-    elif phase == 'to_hospital':
+    display_status = 'En Route to Patient'
+    if phase == 'to_hospital':
         target = active.get('hospital_location')
         display_status = f"Transporting to {active.get('hospital_name', 'Hospital')}"
     else:
         target = active.get('patient_location')
         display_status = 'En Route to Patient'
 
-    # Synchronize validated OSRM route geometry if phase, staleness, and endpoints match
-    route_recalculated = False
-    if has_route_field and len(validated_route_pts) >= 2 and phase not in ('arrived', 'admitted'):
-        # Guard against stale phase or older timestamp overwriting a newer route
-        submitted_phase = data.get('phase') or data.get('route_phase')
-        if submitted_phase == 'to_patient' and phase == 'to_hospital':
-            submitted_phase_mismatch = True
-        elif driver_status in ('assigned', 'en_route_to_patient') and phase == 'to_hospital':
-            submitted_phase_mismatch = True
-        else:
-            submitted_phase_mismatch = bool(submitted_phase and submitted_phase != phase)
-
-        route_ts_ok = True
-        if parsed_device_ts is not None and active.get('route_updated_device_ts') is not None:
-            if parsed_device_ts < (active['route_updated_device_ts'] - 0.5):
-                route_ts_ok = False
-
-        # Spatial continuity: start near current ambulance GPS and end near active target
-        endpoints_ok = True
-        if _haversine_meters(lat, lng, validated_route_pts[0]['lat'], validated_route_pts[0]['lng']) > 1500.0:
-            endpoints_ok = False
-        if target and 'lat' in target and 'lng' in target:
-            if _haversine_meters(target['lat'], target['lng'], validated_route_pts[-1]['lat'], validated_route_pts[-1]['lng']) > 1500.0:
-                endpoints_ok = False
-
-        if not submitted_phase_mismatch and route_ts_ok and endpoints_ok:
-            cur_stored = active.get('route_geometry')
-            should_replace_route = False
-            if not cur_stored or len(cur_stored) < 2:
-                should_replace_route = True
-            elif is_explicit_route_sync:
-                should_replace_route = True
-            elif data.get('route_source', 'osrm') == 'osrm':
-                stored_start_diff = _haversine_meters(
-                    validated_route_pts[0]['lat'], validated_route_pts[0]['lng'],
-                    cur_stored[0]['lat'], cur_stored[0]['lng']
-                )
-                gps_to_new_start = _haversine_meters(lat, lng, validated_route_pts[0]['lat'], validated_route_pts[0]['lng'])
-                if stored_start_diff > 75.0 and gps_to_new_start <= 250.0:
-                    should_replace_route = True
-
-            if should_replace_route:
-                active['route_geometry'] = validated_route_pts
-                sub_src = data.get('route_source', 'osrm')
-                active['route_source'] = sub_src if sub_src in ('osrm', 'unavailable') else 'osrm'
-                active['driver_route_synced'] = True
-                active['last_route_fetch_ts'] = now_time
-                active['route_updated_ts'] = now_time
-                if parsed_device_ts is not None:
-                    active['route_updated_device_ts'] = parsed_device_ts
-                _route_update_limits[emergency_id] = now_time
-                route_recalculated = True
-                poly_len_m = sum(
-                    _haversine_meters(
-                        validated_route_pts[i]['lat'], validated_route_pts[i]['lng'],
-                        validated_route_pts[i + 1]['lat'], validated_route_pts[i + 1]['lng']
-                    )
-                    for i in range(len(validated_route_pts) - 1)
-                )
-                sub_tot_m = data.get('total_distance_meters') or data.get('distance_meters')
-                sub_dur_s = data.get('eta_seconds')
-                eff_tot_m = int(round(float(sub_tot_m))) if sub_tot_m else max(10, int(round(poly_len_m)))
-                eff_dur_s = int(round(float(sub_dur_s))) if sub_dur_s else max(30, int(round((eff_tot_m / 1000.0 / 35.0) * 3600.0)))
-                active['total_distance_meters'] = eff_tot_m
-                active['total_distance_km'] = round(eff_tot_m / 1000.0, 2)
-                active['total_duration_seconds'] = eff_dur_s
-                active['remaining_distance_meters'] = eff_tot_m
-                active['remaining_eta_seconds'] = eff_dur_s
-                active['distance_km'] = active['total_distance_km']
-                active['distance_meters'] = eff_tot_m
-                active['eta'] = max(1, int(round(eff_dur_s / 60.0)))
-                active['eta_seconds'] = eff_dur_s
-                active['eta_source'] = 'osrm' if active['route_source'] == 'osrm' else 'estimated_fallback'
-                active['eta_is_estimate'] = active['route_source'] != 'osrm'
-                active['osrm_eta'] = active['eta'] if active['route_source'] == 'osrm' else None
-
     remaining_dist_km = None
     remaining_dist_meters = None
     remaining_eta_seconds = None
     remaining_eta_minutes = None
+    route_recalculated = False
     deviation_meters = None
 
-    if is_stationary and not route_recalculated and active.get('remaining_distance_meters') is not None and active.get('remaining_eta_seconds') is not None:
+    if is_stationary and active.get('remaining_distance_meters') is not None and active.get('remaining_eta_seconds') is not None:
         # Stationary: KEEP CONSTANT - Never tick down or reduce distance/ETA when stationary!
         remaining_dist_meters = active['remaining_distance_meters']
         remaining_dist_km = active.get('distance_km', round(remaining_dist_meters / 1000.0, 2))
         remaining_eta_seconds = active['remaining_eta_seconds']
         remaining_eta_minutes = active.get('eta', max(1, round(remaining_eta_seconds / 60)))
     else:
-        # Moving or initial/route calculation: check OSRM route deviation & compute road-polyline remaining distance
+        # Moving or initial calculation: check OSRM route deviation & compute road-polyline remaining distance
         if target and 'lat' in target and 'lng' in target:
             cur_route = active.get('route_geometry')
             if cur_route and len(cur_route) >= 2:
@@ -2581,12 +2111,9 @@ def process_location_update(data):
                 deviation_meters, poly_remaining_m = None, None
 
             last_fetch_ts = active.get('last_route_fetch_ts', 0.0)
-            cooldown_ok = (not active.get('driver_route_synced')) or ((now_time - last_fetch_ts) >= 12.0)
             needs_reroute = (
-                not route_recalculated and phase not in ('arrived', 'admitted') and (
-                    (deviation_meters is not None and deviation_meters > 75.0 and cooldown_ok) or
-                    (not cur_route and (now_time - last_fetch_ts) >= 15.0)
-                )
+                (deviation_meters is not None and deviation_meters > 75.0 and (now_time - last_fetch_ts) >= 12.0) or
+                (not cur_route and (now_time - last_fetch_ts) >= 15.0)
             )
             if needs_reroute:
                 active['last_route_fetch_ts'] = now_time
@@ -2594,19 +2121,13 @@ def process_location_update(data):
                 if pts and road_m is not None:
                     active['route_geometry'] = pts
                     active['route_source'] = 'osrm'
-                    active['driver_route_synced'] = True
-                    active['route_updated_ts'] = now_time
-                    if parsed_device_ts is not None:
-                        active['route_updated_device_ts'] = parsed_device_ts
-                    _route_update_limits[emergency_id] = now_time
                     active['total_distance_km'] = round(road_m / 1000.0, 2)
                     active['total_distance_meters'] = int(round(road_m))
                     active['total_duration_seconds'] = max(30, int(round(dur_s)))
                     poly_remaining_m = road_m
                     route_recalculated = True
 
-            on_route_or_rerouted = route_recalculated or deviation_meters is None or deviation_meters <= 250.0
-            if poly_remaining_m is not None and active.get('route_source') == 'osrm' and on_route_or_rerouted:
+            if poly_remaining_m is not None and active.get('route_source') == 'osrm':
                 remaining_dist_meters = max(10, int(round(poly_remaining_m)))
                 remaining_dist_km = round(remaining_dist_meters / 1000.0, 2)
                 tot_m = max(1.0, float(active.get('total_distance_meters') or remaining_dist_meters))
@@ -2623,11 +2144,7 @@ def process_location_update(data):
                         pass
                 remaining_eta_seconds = max(30, int(round(osrm_remaining_s)))
                 remaining_eta_minutes = max(1, int(round(remaining_eta_seconds / 60.0)))
-                active['eta_source'] = 'osrm'
-                active['eta_is_estimate'] = False
-                active['osrm_eta'] = remaining_eta_minutes
             else:
-                # OSRM unavailable fallback: heuristic speed assumptions only (NOT live traffic)
                 crow_flies_km = calculate_distance({'lat': lat, 'lng': lng}, target)
                 road_dist_km = max(0.05, crow_flies_km * 1.25)
                 remaining_dist_km = round(road_dist_km, 2)
@@ -2635,30 +2152,27 @@ def process_location_update(data):
 
                 current_hour = datetime.now().hour
                 if 7 <= current_hour <= 9 or 17 <= current_hour <= 19:
-                    assumed_speed_kmh = 28.0
+                    traffic_speed_kmh = 28.0
                 elif 10 <= current_hour <= 16:
-                    assumed_speed_kmh = 35.0
+                    traffic_speed_kmh = 35.0
                 else:
-                    assumed_speed_kmh = 45.0
+                    traffic_speed_kmh = 45.0
 
                 if speed is not None:
                     try:
                         s_val = float(speed)
                         actual_speed_kmh = (s_val * 3.6) if (data.get('speed_unit') == 'mps') else s_val
                         if actual_speed_kmh >= 3.6:
-                            effective_speed_kmh = max(20.0, min(80.0, assumed_speed_kmh * 0.4 + actual_speed_kmh * 0.6))
+                            effective_speed_kmh = max(20.0, min(80.0, traffic_speed_kmh * 0.4 + actual_speed_kmh * 0.6))
                         else:
-                            effective_speed_kmh = assumed_speed_kmh
+                            effective_speed_kmh = traffic_speed_kmh
                     except (ValueError, TypeError):
-                        effective_speed_kmh = assumed_speed_kmh
+                        effective_speed_kmh = traffic_speed_kmh
                 else:
-                    effective_speed_kmh = assumed_speed_kmh
+                    effective_speed_kmh = traffic_speed_kmh
 
                 remaining_eta_seconds = max(30, int(round((road_dist_km / effective_speed_kmh) * 3600.0)))
                 remaining_eta_minutes = max(1, int(round(remaining_eta_seconds / 60.0)))
-                active['eta_source'] = 'estimated_fallback'
-                active['eta_is_estimate'] = True
-                active['osrm_eta'] = None
 
             active['remaining_distance_meters'] = remaining_dist_meters
             active['remaining_eta_seconds'] = remaining_eta_seconds
@@ -2702,9 +2216,6 @@ def process_location_update(data):
         'stationary': is_stationary,
         'eta': remaining_eta_minutes,
         'eta_seconds': remaining_eta_seconds,
-        'eta_source': active.get('eta_source', 'osrm' if active.get('route_source') == 'osrm' else 'estimated_fallback'),
-        'eta_is_estimate': active.get('eta_is_estimate', active.get('route_source') != 'osrm'),
-        'osrm_eta': active.get('osrm_eta'),
         'ml_eta': active.get('ml_eta'),
         'distanceKm': remaining_dist_km,
         'distance_km': remaining_dist_km,
@@ -2757,17 +2268,13 @@ def process_location_update(data):
 @socketio.on('join_trip')
 def handle_join_trip(data):
     """
-    Subscribes an authorized client (Citizen, Driver, or Hospital) to a unified trip room.
+    Subscribes any client (Citizen, Driver, or Hospital) to a unified trip room.
     Accepts tripId as string or dict {'tripId': 'trip_xxx'}.
     """
     if isinstance(data, dict):
         raw_id = data.get('tripId') or data.get('trip_id') or data.get('emergencyId') or data.get('emergency_id')
-        tracking_token = data.get('trackingToken') or data.get('tracking_token')
-        req_amb_id = data.get('ambulanceId') or data.get('ambulance_id')
     else:
         raw_id = str(data) if data else None
-        tracking_token = None
-        req_amb_id = None
 
     if not raw_id:
         emit('tracking:error', {'code': 'MISSING_TRIP_ID', 'message': 'tripId is required'})
@@ -2775,105 +2282,83 @@ def handle_join_trip(data):
 
     clean_id = str(raw_id).replace('trip_', '')
     trip_room = f"trip_{clean_id}"
-    active = ACTIVE_EMERGENCIES.get(clean_id)
-
-    if not active:
-        emit('tracking:error', {'code': 'EMERGENCY_NOT_FOUND', 'message': f'Emergency {clean_id} not found'})
-        return
-
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
-        return
-
-    if req_amb_id and active.get('ambulance_id') != req_amb_id:
-        emit('tracking:error', {'code': 'UNAUTHORIZED_AMBULANCE', 'message': 'Ambulance not assigned to this trip'})
-        return
 
     join_room(trip_room)
     join_room(f"emergency:{clean_id}")
     join_room(f"emergency_{clean_id}")
+    print(f"[Socket] Client joined trip room: {trip_room}")
 
-    amb_id = active.get('ambulance_id')
-    amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
-    tracking_info = active.get('tracking', {})
-    latest_loc, eff_tracking_status = _extract_valid_ambulance_location(active, amb)
+    active = ACTIVE_EMERGENCIES.get(clean_id)
+    if active:
+        amb_id = active.get('ambulance_id')
+        amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
+        tracking_info = active.get('tracking', {})
+        latest_loc = (
+            tracking_info.get('latest_location')
+            or (amb and amb.get('location'))
+            or active.get('ambulance_location')
+            or active.get('patient_location')
+        )
 
-    phase = active.get('phase', 'to_patient')
-    target = active.get('hospital_location') if phase == 'to_hospital' else active.get('patient_location')
-    cur_route = active.get('route_geometry')
-    route_origin_mismatch = False
-    if cur_route and len(cur_route) >= 2 and latest_loc and 'lat' in latest_loc and 'lng' in latest_loc:
-        if _haversine_meters(latest_loc['lat'], latest_loc['lng'], cur_route[0]['lat'], cur_route[0]['lng']) > 75.0:
-            route_origin_mismatch = True
-
-    if phase not in ('arrived', 'admitted') and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
-        if not cur_route or active.get('distance_km') in (None, 0) or (route_origin_mismatch and not active.get('driver_route_synced')):
+        target = active.get('hospital_location') if active.get('phase') == 'to_hospital' else active.get('patient_location')
+        if (active.get('distance_km') is None or active.get('distance_km') == 0) and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
             leg = compute_leg_routing_metrics(latest_loc, target)
             active['distance_km'] = leg['distance_km']
-            active['distance_meters'] = leg['distance_meters']
             active['remaining_distance_meters'] = leg['distance_meters']
             active['total_distance_km'] = leg['distance_km']
             active['total_distance_meters'] = leg['distance_meters']
             active['total_duration_seconds'] = leg['duration_seconds']
             active['eta'] = leg['eta_minutes']
-            active['eta_seconds'] = leg['duration_seconds']
             active['remaining_eta_seconds'] = leg['duration_seconds']
-            active['eta_source'] = leg['eta_source']
-            active['eta_is_estimate'] = leg['eta_is_estimate']
-            active['osrm_eta'] = leg['osrm_eta_minutes']
             if leg['route_geometry']:
                 active['route_geometry'] = leg['route_geometry']
                 active['route_source'] = leg['route_source']
 
-    dist_km = active.get('distance_km')
-    dist_m = active.get('remaining_distance_meters', int(dist_km * 1000) if dist_km is not None else None)
-    eta_m = active.get('eta')
-    eta_s = active.get('remaining_eta_seconds', eta_m * 60 if eta_m is not None else None)
+        dist_km = active.get('distance_km', 2.0)
+        dist_m = active.get('remaining_distance_meters', int(dist_km * 1000))
+        eta_m = active.get('eta', 5)
+        eta_s = active.get('remaining_eta_seconds', eta_m * 60)
 
-    snapshot = {
-        'tripId': trip_room,
-        'trip_id': trip_room,
-        'emergencyId': clean_id,
-        'emergency_id': clean_id,
-        'role': 'snapshot',
-        'ambulanceId': amb_id,
-        'ambulance_id': amb_id,
-        'location': latest_loc,
-        'lat': latest_loc.get('lat') if isinstance(latest_loc, dict) else None,
-        'lng': latest_loc.get('lng') if isinstance(latest_loc, dict) else None,
-        'latitude': latest_loc.get('lat') if isinstance(latest_loc, dict) else None,
-        'longitude': latest_loc.get('lng') if isinstance(latest_loc, dict) else None,
-        'accuracy': latest_loc.get('accuracy') if isinstance(latest_loc, dict) else None,
-        'heading': latest_loc.get('heading') if isinstance(latest_loc, dict) else None,
-        'speed': latest_loc.get('speed') if isinstance(latest_loc, dict) else None,
-        'patient_location': active.get('patient_location'),
-        'patientLocation': active.get('patient_location'),
-        'hospital_location': active.get('hospital_location'),
-        'hospitalLocation': active.get('hospital_location'),
-        'status': active.get('status', 'Ambulance Dispatched'),
-        'phase': active.get('phase', 'to_patient'),
-        'eta': eta_m,
-        'eta_seconds': eta_s,
-        'etaSeconds': eta_s,
-        'eta_source': active.get('eta_source', 'osrm' if active.get('route_source') == 'osrm' else 'estimated_fallback'),
-        'eta_is_estimate': active.get('eta_is_estimate', active.get('route_source') != 'osrm'),
-        'osrm_eta': active.get('osrm_eta'),
-        'ml_eta': active.get('ml_eta'),
-        'distanceKm': dist_km,
-        'distance_km': dist_km,
-        'distance_meters': dist_m,
-        'distanceMeters': dist_m,
-        'total_distance_km': active.get('total_distance_km', dist_km),
-        'total_distance_meters': active.get('total_distance_meters', dist_m),
-        'route_geometry': active.get('route_geometry'),
-        'hospital_route_geometry': active.get('hospital_route_geometry'),
-        'route_source': active.get('route_source', 'unavailable'),
-        'trackingStatus': eff_tracking_status,
-        'tracking_status': eff_tracking_status,
-        'timestamp': tracking_info.get('last_update_iso') or get_utc_iso()
-    }
-    emit('tracking:initial_state', snapshot)
-    emit('location_broadcast', snapshot)
+        snapshot = {
+            'tripId': trip_room,
+            'trip_id': trip_room,
+            'emergencyId': clean_id,
+            'emergency_id': clean_id,
+            'role': 'snapshot',
+            'ambulanceId': amb_id,
+            'ambulance_id': amb_id,
+            'location': latest_loc,
+            'lat': latest_loc.get('lat') if isinstance(latest_loc, dict) else None,
+            'lng': latest_loc.get('lng') if isinstance(latest_loc, dict) else None,
+            'latitude': latest_loc.get('lat') if isinstance(latest_loc, dict) else None,
+            'longitude': latest_loc.get('lng') if isinstance(latest_loc, dict) else None,
+            'accuracy': latest_loc.get('accuracy') if isinstance(latest_loc, dict) else None,
+            'heading': latest_loc.get('heading') if isinstance(latest_loc, dict) else None,
+            'speed': latest_loc.get('speed') if isinstance(latest_loc, dict) else None,
+            'patient_location': active.get('patient_location'),
+            'patientLocation': active.get('patient_location'),
+            'hospital_location': active.get('hospital_location'),
+            'hospitalLocation': active.get('hospital_location'),
+            'status': active.get('status', 'Ambulance Dispatched'),
+            'phase': active.get('phase', 'to_patient'),
+            'eta': eta_m,
+            'eta_seconds': eta_s,
+            'etaSeconds': eta_s,
+            'ml_eta': active.get('ml_eta'),
+            'distanceKm': dist_km,
+            'distance_km': dist_km,
+            'distance_meters': dist_m,
+            'distanceMeters': dist_m,
+            'total_distance_km': active.get('total_distance_km', dist_km),
+            'total_distance_meters': active.get('total_distance_meters', dist_m),
+            'route_geometry': active.get('route_geometry'),
+            'hospital_route_geometry': active.get('hospital_route_geometry'),
+            'route_source': active.get('route_source', 'unavailable'),
+            'trackingStatus': tracking_info.get('status', 'waiting'),
+            'timestamp': tracking_info.get('last_update_iso') or get_utc_iso()
+        }
+        emit('tracking:initial_state', snapshot)
+        emit('location_broadcast', snapshot)
 
 
 @socketio.on('update_location')
@@ -2890,7 +2375,10 @@ def handle_update_location(data):
     raw_id = data.get('tripId') or data.get('trip_id') or data.get('emergencyId') or data.get('emergency_id')
     amb_id = data.get('ambulanceId') or data.get('ambulance_id')
     if not raw_id and amb_id:
-        raw_id, _ = _resolve_active_emergency(None, amb_id)
+        for e_id, e_info in ACTIVE_EMERGENCIES.items():
+            if e_info.get('ambulance_id') == amb_id:
+                raw_id = e_id
+                break
 
     if not raw_id:
         if amb_id:
@@ -2909,13 +2397,6 @@ def handle_update_location(data):
             return
 
         active = ACTIVE_EMERGENCIES.get(clean_id)
-        if not active:
-            emit('tracking:error', {'code': 'EMERGENCY_NOT_FOUND', 'message': f'Emergency {clean_id} not found'})
-            return
-        tok = data.get('trackingToken') or data.get('tracking_token')
-        if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tok):
-            emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
-            return
         if active:
             prev_pat = active.get('patient_location')
             new_pat = {'lat': lat, 'lng': lng}
@@ -2932,9 +2413,6 @@ def handle_update_location(data):
                     active['distance_meters'] = leg['distance_meters']
                     active['eta'] = leg['eta_minutes']
                     active['eta_seconds'] = leg['duration_seconds']
-                    active['eta_source'] = leg['eta_source']
-                    active['eta_is_estimate'] = leg['eta_is_estimate']
-                    active['osrm_eta'] = leg['osrm_eta_minutes']
                     if leg['route_geometry']:
                         active['route_geometry'] = leg['route_geometry']
                         active['route_source'] = leg['route_source']
@@ -2942,7 +2420,6 @@ def handle_update_location(data):
                         active['total_distance_meters'] = leg['distance_meters']
                         active['total_duration_seconds'] = leg['duration_seconds']
                     active['last_route_fetch_ts'] = time.time()
-                    active['route_updated_ts'] = time.time()
                 dist = active.get('distance_km', 2.0)
                 dist_m = active.get('remaining_distance_meters', int(dist * 1000))
                 eta = active.get('eta', 5)
@@ -2975,10 +2452,6 @@ def handle_update_location(data):
                 'total_distance_meters': active.get('total_distance_meters', dist_m),
                 'eta': eta,
                 'eta_seconds': eta_s,
-                'eta_source': active.get('eta_source', 'osrm' if active.get('route_source') == 'osrm' else 'estimated_fallback'),
-                'eta_is_estimate': active.get('eta_is_estimate', active.get('route_source') != 'osrm'),
-                'osrm_eta': active.get('osrm_eta'),
-                'ml_eta': active.get('ml_eta'),
                 'route_geometry': active.get('route_geometry'),
                 'route_source': active.get('route_source', 'unavailable'),
                 'timestamp': data.get('timestamp') or get_utc_iso()
@@ -3032,47 +2505,45 @@ def handle_tracking_subscribe(data):
         emit('tracking:error', {'code': 'EMERGENCY_NOT_FOUND', 'message': f'Emergency {emergency_id} not active'})
         return
 
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
-        return
+    if active.get('tracking_token') and tracking_token:
+        if active['tracking_token'] != tracking_token:
+            emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid tracking authorization token'})
+            return
 
-    join_room(f"trip_{emergency_id}")
     join_room(f"emergency:{emergency_id}")
     join_room(f"emergency_{emergency_id}")
+    print(f"[Socket] Client joined tracking room for emergency:{emergency_id}")
 
     amb_id = active.get('ambulance_id')
     amb = next((a for a in fetch_ambulances() if a['id'] == amb_id), None)
     tracking_info = active.get('tracking', {})
-    latest_loc, tracking_status = _extract_valid_ambulance_location(active, amb)
+    latest_loc = (
+        tracking_info.get('latest_location')
+        or (amb and amb.get('location'))
+        or active.get('ambulance_location')
+        or active.get('patient_location')
+        or {'lat': 13.9780, 'lng': 74.5520}
+    )
+    tracking_status = tracking_info.get('status', 'waiting')
 
-    phase = active.get('phase', 'to_patient')
-    target = active.get('hospital_location') if phase == 'to_hospital' else active.get('patient_location')
-    cur_route = active.get('route_geometry')
-    route_origin_mismatch = False
-    if cur_route and len(cur_route) >= 2 and latest_loc and 'lat' in latest_loc and 'lng' in latest_loc:
-        if _haversine_meters(latest_loc['lat'], latest_loc['lng'], cur_route[0]['lat'], cur_route[0]['lng']) > 75.0:
-            route_origin_mismatch = True
+    target = active.get('hospital_location') if active.get('phase') == 'to_hospital' else active.get('patient_location')
+    if (active.get('distance_km') is None or active.get('distance_km') == 0) and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
+        leg = compute_leg_routing_metrics(latest_loc, target)
+        active['distance_km'] = leg['distance_km']
+        active['remaining_distance_meters'] = leg['distance_meters']
+        active['total_distance_km'] = leg['distance_km']
+        active['total_distance_meters'] = leg['distance_meters']
+        active['total_duration_seconds'] = leg['duration_seconds']
+        active['eta'] = leg['eta_minutes']
+        active['remaining_eta_seconds'] = leg['duration_seconds']
+        if leg['route_geometry']:
+            active['route_geometry'] = leg['route_geometry']
+            active['route_source'] = leg['route_source']
 
-    if phase not in ('arrived', 'admitted') and latest_loc and target and 'lat' in latest_loc and 'lng' in latest_loc and 'lat' in target and 'lng' in target:
-        if not cur_route or active.get('distance_km') in (None, 0) or (route_origin_mismatch and not active.get('driver_route_synced')):
-            leg = compute_leg_routing_metrics(latest_loc, target)
-            active['distance_km'] = leg['distance_km']
-            active['distance_meters'] = leg['distance_meters']
-            active['remaining_distance_meters'] = leg['distance_meters']
-            active['total_distance_km'] = leg['distance_km']
-            active['total_distance_meters'] = leg['distance_meters']
-            active['total_duration_seconds'] = leg['duration_seconds']
-            active['eta'] = leg['eta_minutes']
-            active['eta_seconds'] = leg['duration_seconds']
-            active['remaining_eta_seconds'] = leg['duration_seconds']
-            if leg['route_geometry']:
-                active['route_geometry'] = leg['route_geometry']
-                active['route_source'] = leg['route_source']
-
-    dist_km = active.get('distance_km')
-    dist_m = active.get('remaining_distance_meters', int(dist_km * 1000) if dist_km is not None else None)
-    eta_m = active.get('eta')
-    eta_s = active.get('remaining_eta_seconds', eta_m * 60 if eta_m is not None else None)
+    dist_km = active.get('distance_km', 2.0)
+    dist_m = active.get('remaining_distance_meters', int(dist_km * 1000))
+    eta_m = active.get('eta', 5)
+    eta_s = active.get('remaining_eta_seconds', eta_m * 60)
 
     snapshot = {
         'emergencyId': emergency_id,
@@ -3094,9 +2565,6 @@ def handle_tracking_subscribe(data):
         'eta': eta_m,
         'eta_seconds': eta_s,
         'etaSeconds': eta_s,
-        'eta_source': active.get('eta_source', 'osrm' if active.get('route_source') == 'osrm' else 'estimated_fallback'),
-        'eta_is_estimate': active.get('eta_is_estimate', active.get('route_source') != 'osrm'),
-        'osrm_eta': active.get('osrm_eta'),
         'ml_eta': active.get('ml_eta'),
         'distanceKm': dist_km,
         'distance_km': dist_km,
@@ -3146,8 +2614,8 @@ def handle_tracking_start(data):
         emit('tracking:error', {'code': 'UNAUTHORIZED_AMBULANCE', 'message': 'Ambulance not assigned to this emergency'})
         return
 
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
+    if active.get('tracking_token') and tracking_token and active['tracking_token'] != tracking_token:
+        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid tracking token'})
         return
 
     tracking = active.setdefault('tracking', {})
@@ -3162,7 +2630,6 @@ def handle_tracking_start(data):
         'startedAt': get_utc_iso()
     }
     emit('tracking:started', payload)
-    socketio.emit('tracking:started', payload, room=f"trip_{emergency_id}")
     socketio.emit('tracking:started', payload, room=f"emergency:{emergency_id}")
     socketio.emit('tracking:started', payload, room=f"emergency_{emergency_id}")
     print(f"[Tracking] GPS sharing started for emergency {emergency_id} by ambulance {amb_id}")
@@ -3193,49 +2660,35 @@ def handle_tracking_stop(data):
         return
     emergency_id = data.get('emergencyId') or data.get('emergency_id')
     amb_id = data.get('ambulanceId') or data.get('ambulance_id')
-    tracking_token = data.get('trackingToken') or data.get('tracking_token')
     reason = data.get('reason', 'stopped_by_driver')
 
     active = ACTIVE_EMERGENCIES.get(emergency_id)
-    if not active:
-        emit('tracking:error', {'code': 'EMERGENCY_NOT_FOUND', 'message': 'Emergency not active'})
-        return
-    if active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
-        return
-    if active.get('ambulance_id') == amb_id or not amb_id:
-        tracking = active.setdefault('tracking', {})
-        tracking['status'] = 'stopped'
-        payload = {
-            'emergencyId': emergency_id,
-            'emergency_id': emergency_id,
-            'ambulanceId': amb_id or active.get('ambulance_id'),
-            'ambulance_id': amb_id or active.get('ambulance_id'),
-            'status': 'stopped',
-            'reason': reason,
-            'timestamp': get_utc_iso()
-        }
-        emit('tracking:stopped', payload)
-        socketio.emit('tracking:stopped', payload, room=f"trip_{emergency_id}")
-        socketio.emit('tracking:stopped', payload, room=f"emergency:{emergency_id}")
-        socketio.emit('tracking:stopped', payload, room=f"emergency_{emergency_id}")
-        print(f"[Tracking] GPS sharing stopped for emergency {emergency_id}")
+    if active:
+        if active.get('ambulance_id') == amb_id or not amb_id:
+            tracking = active.setdefault('tracking', {})
+            tracking['status'] = 'stopped'
+            payload = {
+                'emergencyId': emergency_id,
+                'emergency_id': emergency_id,
+                'ambulanceId': amb_id or active.get('ambulance_id'),
+                'ambulance_id': amb_id or active.get('ambulance_id'),
+                'status': 'stopped',
+                'reason': reason,
+                'timestamp': get_utc_iso()
+            }
+            emit('tracking:stopped', payload)
+            socketio.emit('tracking:stopped', payload, room=f"emergency:{emergency_id}")
+            socketio.emit('tracking:stopped', payload, room=f"emergency_{emergency_id}")
+            print(f"[Tracking] GPS sharing stopped for emergency {emergency_id}")
 
 
 @socketio.on('driver_status_update')
 def handle_driver_status_update(data):
-    if not isinstance(data, dict):
-        return
     amb_id = data.get('ambulance_id') or data.get('ambulanceId')
     emergency_id = data.get('emergency_id') or data.get('emergencyId')
     status = data.get('status')
-    tracking_token = data.get('trackingToken') or data.get('tracking_token')
-    resolved_id, active = _resolve_active_emergency(emergency_id, amb_id)
-    if active and active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), tracking_token):
-        emit('tracking:error', {'code': 'UNAUTHORIZED', 'message': 'Invalid or missing tracking authorization token'})
-        return
     if amb_id and status:
-        process_ambulance_status_change(amb_id, resolved_id or emergency_id, status)
+        process_ambulance_status_change(amb_id, emergency_id, status)
 
 
 # ============================================================
@@ -3334,6 +2787,7 @@ def notify_ambulance(ambulance, response):
     }
     socketio.emit('new_assignment', job_payload, room=f"ambulance:{ambulance['id']}")
     socketio.emit('new_assignment', job_payload, room=f"ambulance_{ambulance['id']}")
+    socketio.emit('new_assignment', job_payload)
     print(f"[Ambulance] Notified {ambulance['id']} of {response['emergency_id']}")
 
     def make_call():
@@ -3354,46 +2808,29 @@ def handle_join_ambulance(data):
         lat = data.get('lat') if data.get('lat') is not None else data.get('latitude')
         lng = data.get('lng') if data.get('lng') is not None else data.get('longitude')
         if lat is not None and lng is not None:
-            resolved_id, _ = _resolve_active_emergency(None, ambulance_id)
-            ok, err = process_location_update({
-                'ambulance_id': ambulance_id,
-                'emergency_id': resolved_id,
-                'tracking_token': data.get('trackingToken') or data.get('tracking_token'),
-                'latitude': lat,
-                'longitude': lng,
-                'accuracy': data.get('accuracy'),
-                'heading': data.get('heading'),
-                'speed': data.get('speed'),
-                'timestamp': data.get('timestamp')
-            })
-            if not ok and isinstance(err, dict):
-                emit('tracking:error', err)
+            valid, lat, lng = validate_coordinates(lat, lng)
+            if valid:
+                for a in fetch_ambulances():
+                    if a['id'] == ambulance_id:
+                        a['location'] = {'lat': lat, 'lng': lng}
+                for d in DEFAULT_AMBULANCES:
+                    if d['id'] == ambulance_id:
+                        d['location'] = {'lat': lat, 'lng': lng}
+                update_ambulance_status(ambulance_id, {'location_lat': lat, 'location_lng': lng})
+                process_location_update({'ambulance_id': ambulance_id, 'latitude': lat, 'longitude': lng})
         emit('joined', {'ambulance_id': ambulance_id})
 
 @socketio.on('join_hospital')
 def handle_join_hospital(data):
-    if not isinstance(data, dict):
-        emit('hospital:error', {'code': 'INVALID_PAYLOAD', 'message': 'Payload must be a dictionary'})
-        return
     hospital_id = data.get('hospital_id') or data.get('hospitalId')
-    hospital_token = data.get('hospital_token') or data.get('hospitalToken')
-    if not _is_valid_hospital_token(hospital_token):
-        emit('hospital:error', {'code': 'UNAUTHORIZED', 'message': 'Valid hospital authorization token required'})
-        return
-    known_hospital = next((h for h in fetch_hospitals() if str(h.get('id')) == str(hospital_id)), None)
-    if not known_hospital:
-        emit('hospital:error', {'code': 'UNKNOWN_HOSPITAL', 'message': 'Hospital not found'})
-        return
-    join_room(f"hospital:{hospital_id}")
-    join_room(f"hospital_{hospital_id}")
-    emit('joined', {'hospital_id': hospital_id})
+    if hospital_id:
+        join_room(f"hospital:{hospital_id}")
+        join_room(f"hospital_{hospital_id}")
+        emit('joined', {'hospital_id': hospital_id})
 
 @socketio.on('hospital_resource_update')
 def handle_socket_hospital_resource_update(data):
     if not isinstance(data, dict): return
-    if not _is_valid_hospital_token(data.get('hospital_token') or data.get('hospitalToken')):
-        emit('hospital:error', {'code': 'UNAUTHORIZED', 'message': 'Valid hospital authorization token required'})
-        return
     h_id = data.get('hospital_id') or data.get('hospitalId')
     if h_id:
         with app.test_request_context(json=data):
@@ -3402,18 +2839,12 @@ def handle_socket_hospital_resource_update(data):
 @socketio.on('er_prepare_bay')
 def handle_socket_er_prepare_bay(data):
     if not isinstance(data, dict): return
-    if not _is_valid_hospital_token(data.get('hospital_token') or data.get('hospitalToken')):
-        emit('hospital:error', {'code': 'UNAUTHORIZED', 'message': 'Valid hospital authorization token required'})
-        return
     with app.test_request_context(json=data):
         hospital_acknowledge_emergency()
 
 @socketio.on('admit_patient')
 def handle_socket_admit_patient(data):
     if not isinstance(data, dict): return
-    if not _is_valid_hospital_token(data.get('hospital_token') or data.get('hospitalToken')):
-        emit('hospital:error', {'code': 'UNAUTHORIZED', 'message': 'Valid hospital authorization token required'})
-        return
     with app.test_request_context(json=data):
         hospital_admit_patient()
 
@@ -3422,19 +2853,11 @@ def ambulance_respond(ambulance_id):
     data = request.json or {}
     accepted = data.get('accepted', True)
     emergency_id = data.get('emergency_id') or data.get('emergencyId')
-    req_token = data.get('tracking_token') or data.get('trackingToken') or request.headers.get('X-Tracking-Token')
-
+    
     ambulances = fetch_ambulances()
     ambulance = next((a for a in ambulances if a['id'] == ambulance_id), None)
     if not ambulance:
         return jsonify({'error': 'Unknown ambulance'}), 404
-
-    act_emg = ACTIVE_EMERGENCIES.get(emergency_id) if emergency_id else None
-    if act_emg:
-        if act_emg.get('tracking_token') and not _is_valid_tracking_token(act_emg.get('tracking_token'), req_token):
-            return jsonify({'error': 'Invalid or missing tracking authorization token', 'code': 'UNAUTHORIZED'}), 401
-        if act_emg.get('ambulance_id') and act_emg.get('ambulance_id') != ambulance_id:
-            return jsonify({'error': 'Ambulance not assigned to this emergency', 'code': 'UNAUTHORIZED_AMBULANCE'}), 403
 
     if accepted:
         # Check if driver provided their real device GPS upon accepting
@@ -3444,10 +2867,9 @@ def ambulance_respond(ambulance_id):
         if driver_lat is not None and driver_lng is not None:
             valid_loc, d_lat, d_lng = validate_coordinates(driver_lat, driver_lng)
             if valid_loc:
-                ok_gps, _ = process_location_update({
+                process_location_update({
                     'ambulance_id': ambulance_id,
                     'emergency_id': emergency_id,
-                    'tracking_token': req_token,
                     'latitude': d_lat,
                     'longitude': d_lng,
                     'accuracy': data.get('accuracy'),
@@ -3456,22 +2878,13 @@ def ambulance_respond(ambulance_id):
                     'status': 'en_route_to_patient',
                     'timestamp': get_utc_iso()
                 })
-                if not ok_gps and act_emg:
-                    ambulance['location'] = {'lat': d_lat, 'lng': d_lng}
-                    for d in DEFAULT_AMBULANCES:
-                        if d['id'] == ambulance_id:
-                            d['location'] = {'lat': d_lat, 'lng': d_lng}
 
         update_ambulance_status(ambulance_id, {'driver_status': 'accepted'})
-        responded_payload = {
+        socketio.emit('driver_responded', {
             'ambulance_id': ambulance_id,
             'emergency_id': emergency_id,
             'status': 'accepted',
-        }
-        if emergency_id:
-            socketio.emit('driver_responded', responded_payload, room=f"trip_{emergency_id}")
-            socketio.emit('driver_responded', responded_payload, room=f"emergency:{emergency_id}")
-        socketio.emit('driver_responded', responded_payload, room=f"ambulance:{ambulance_id}")
+        })
         process_ambulance_status_change(ambulance_id, emergency_id, 'accepted')
         active = ACTIVE_EMERGENCIES.get(emergency_id, {})
         return jsonify({
@@ -3519,19 +2932,10 @@ def ambulance_respond(ambulance_id):
             available_ambulances = [a for a in ambulances if a['id'] != ambulance_id] or ambulances
             
         active = ACTIVE_EMERGENCIES.get(emergency_id)
-        patient_location = data.get('patient_location') or (active and active.get('patient_location'))
-        if not patient_location or not validate_coordinates(patient_location.get('lat'), patient_location.get('lng'))[0]:
-            return jsonify({'error': 'Valid patient_location is required to reroute emergency.'}), 400
-
-        located_avail = [
-            a for a in available_ambulances
-            if isinstance(a.get('location'), dict) and validate_coordinates(a['location'].get('lat'), a['location'].get('lng'))[0]
-        ]
-        if not located_avail:
-            return jsonify({'error': 'No ambulance with valid GPS coordinates is available for reassignment.'}), 503
-
+        patient_location = data.get('patient_location') or (active and active.get('patient_location')) or {'lat': 13.9780, 'lng': 74.5520}
+        
         nearest_ambulance = min(
-            located_avail,
+            available_ambulances,
             key=lambda a: calculate_distance(patient_location, a['location'])
         )
         
@@ -3547,80 +2951,40 @@ def ambulance_respond(ambulance_id):
         current_token = active.get('tracking_token') if active else secrets.token_urlsafe(24)
 
         if active:
-            leg = compute_leg_routing_metrics(nearest_ambulance['location'], patient_location)
             active['ambulance_id'] = nearest_ambulance['id']
             active['ambulance_location'] = nearest_ambulance['location'].copy()
             active['driver_status'] = 'notified'
-            active['driver_route_synced'] = False
             active['status'] = 'Rerouted to Next Ambulance'
-            active['route_geometry'] = leg['route_geometry']
-            active['route_source'] = leg['route_source']
-            active['distance_km'] = leg['distance_km']
-            active['distance_meters'] = leg['distance_meters']
-            active['remaining_distance_meters'] = leg['distance_meters']
-            active['total_distance_km'] = leg['distance_km']
-            active['total_distance_meters'] = leg['distance_meters']
-            active['total_duration_seconds'] = leg['duration_seconds']
-            active['eta'] = leg['eta_minutes']
-            active['eta_seconds'] = leg['duration_seconds']
-            active['remaining_eta_seconds'] = leg['duration_seconds']
-            active['eta_source'] = leg['eta_source']
-            active['eta_is_estimate'] = leg['eta_is_estimate']
-            active['osrm_eta'] = leg['osrm_eta_minutes']
-            active['ml_eta'] = leg['ml_eta_minutes']
-            active['last_route_fetch_ts'] = time.time()
-            active['route_updated_ts'] = time.time()
             active['tracking'] = {
                 'status': 'waiting',
-                'has_gps_fix': False,
                 'latest_location': nearest_ambulance['location'].copy(),
                 'device_timestamp': None,
                 'server_timestamp': time.time(),
                 'last_update_iso': get_utc_iso()
             }
             
-            trip_room = f"trip_{emergency_id}"
             reroute_payload = {
-                'tripId': trip_room,
-                'trip_id': trip_room,
                 'emergencyId': emergency_id,
                 'emergency_id': emergency_id,
-                'role': 'driver',
                 'ambulanceId': nearest_ambulance['id'],
                 'ambulance_id': nearest_ambulance['id'],
                 'ambulanceName': nearest_ambulance.get('name', 'Ambulance Unit'),
                 'ambulance_name': nearest_ambulance.get('name', 'Ambulance Unit'),
                 'location': nearest_ambulance['location'],
-                'ambulance_location': nearest_ambulance['location'],
                 'latitude': nearest_ambulance['location']['lat'],
                 'longitude': nearest_ambulance['location']['lng'],
                 'status': 'Rerouted to Next Ambulance',
                 'phase': 'to_patient',
-                'eta': leg['eta_minutes'],
-                'eta_seconds': leg['duration_seconds'],
-                'eta_source': leg['eta_source'],
-                'eta_is_estimate': leg['eta_is_estimate'],
-                'osrm_eta': leg['osrm_eta_minutes'],
-                'ml_eta': leg['ml_eta_minutes'],
-                'distanceKm': leg['distance_km'],
-                'distance_km': leg['distance_km'],
-                'distance_meters': leg['distance_meters'],
-                'total_distance_km': leg['distance_km'],
-                'total_distance_meters': leg['distance_meters'],
-                'route_geometry': leg['route_geometry'],
-                'route_source': leg['route_source'],
-                'route_recalculated': True,
+                'eta': data.get('eta', 10),
+                'distanceKm': data.get('distance', 2.0),
+                'distance_km': data.get('distance', 2.0),
                 'trackingStatus': 'waiting',
                 'tracking_status': 'waiting',
                 'rerouted': True,
                 'timestamp': get_utc_iso()
             }
-            socketio.emit('location_broadcast', reroute_payload, room=trip_room)
-            socketio.emit('location_broadcast', reroute_payload, room=f"emergency:{emergency_id}")
-            socketio.emit('ambulance:location:updated', reroute_payload, room=trip_room)
             socketio.emit('ambulance:location:updated', reroute_payload, room=f"emergency:{emergency_id}")
             socketio.emit('ambulance:location:updated', reroute_payload, room=f"emergency_{emergency_id}")
-            socketio.emit('ambulance_update', reroute_payload, room=trip_room)
             socketio.emit('ambulance_update', reroute_payload, room=f"emergency:{emergency_id}")
             socketio.emit('ambulance_update', reroute_payload, room=f"emergency_{emergency_id}")
 
@@ -3631,13 +2995,8 @@ def ambulance_respond(ambulance_id):
             'severity': data.get('severity', 'High'),
             'patient_location': patient_location,
             'hospital': data.get('hospital', {}),
-            'eta': active.get('eta', data.get('eta', 10)) if active else data.get('eta', 10),
-            'eta_seconds': active.get('eta_seconds', 600) if active else 600,
-            'distance': active.get('distance_km', data.get('distance', 2.0)) if active else data.get('distance', 2.0),
-            'distance_km': active.get('distance_km', data.get('distance', 2.0)) if active else data.get('distance', 2.0),
-            'distance_meters': active.get('distance_meters', 2000) if active else 2000,
-            'route_geometry': active.get('route_geometry') if active else None,
-            'route_source': active.get('route_source', 'unavailable') if active else 'unavailable',
+            'eta': data.get('eta', 10),
+            'distance': data.get('distance', 2.0),
             'tracking_token': current_token,
             'trackingToken': current_token
         }
@@ -3654,11 +3013,7 @@ def ambulance_status(ambulance_id):
     data = request.json or {}
     status = data.get('status')
     emergency_id = data.get('emergency_id') or data.get('emergencyId')
-    req_token = data.get('tracking_token') or data.get('trackingToken') or request.headers.get('X-Tracking-Token')
-    resolved_id, active = _resolve_active_emergency(emergency_id, ambulance_id)
-    if active and active.get('tracking_token') and not _is_valid_tracking_token(active.get('tracking_token'), req_token):
-        return jsonify({'error': 'Invalid or missing tracking authorization token', 'code': 'UNAUTHORIZED'}), 401
-    result = process_ambulance_status_change(ambulance_id, resolved_id or emergency_id, status)
+    result = process_ambulance_status_change(ambulance_id, emergency_id, status)
     if 'error' in result:
         return jsonify(result), 404
     return jsonify({'ok': True})
@@ -3666,17 +3021,12 @@ def ambulance_status(ambulance_id):
 @app.route('/api/ambulance/<ambulance_id>/location', methods=['POST', 'PATCH'])
 @app.route('/api/ambulances/<ambulance_id>/location', methods=['POST', 'PATCH'])
 def update_ambulance_gps(ambulance_id):
-    data = dict(request.json or {})
+    data = request.json or {}
     data['ambulance_id'] = ambulance_id
-    hdr_token = request.headers.get('X-Tracking-Token')
-    if hdr_token and not data.get('tracking_token') and not data.get('trackingToken'):
-        data['tracking_token'] = hdr_token
     success, res = process_location_update(data)
     if success:
         return jsonify({'ok': True, 'data': res})
-    code = res.get('code') if isinstance(res, dict) else None
-    status_code = 401 if code == 'UNAUTHORIZED' else (403 if code == 'UNAUTHORIZED_AMBULANCE' else 400)
-    return jsonify({'error': res.get('message', 'Invalid location'), 'code': code}), status_code
+    return jsonify({'error': res.get('message', 'Invalid location'), 'code': res.get('code')}), 400
 
 
 # ============================================================# ============================================================
